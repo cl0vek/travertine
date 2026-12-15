@@ -1,0 +1,45 @@
+# Docker Compose file with anchors and merge keys.
+x-common: &common
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+  environment: &env
+    TZ: UTC
+    LOG_LEVEL: info
+
+services:
+  web:
+    <<: *common
+    image: nginx:1.25-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - static:/srv/static
+    depends_on: [app]
+  app:
+    <<: *common
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=1.4.2
+    environment:
+      <<: *env
+      DATABASE_URL: postgres://app:secret@db:5432/app
+      FEATURE_FLAGS: "on"      # a string: quoted so YAML 1.1 tools agree
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      retries: 3
+  db:
+    <<: *common
+    image: postgres:16
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+volumes:
+  static:
+  pgdata:

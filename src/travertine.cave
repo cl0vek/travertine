@@ -1,0 +1,6272 @@
+// Travertine — a YAML 1.2.2 parser and emitter for Cave.
+//
+// The parser has three stages, after libyaml's design. The scanner turns the
+// input into tokens: it tracks block indentation with a stack of columns, and
+// "simple keys" (a scalar or flow collection that turns out to be a mapping
+// key when a `:` follows on the same line) as flags on queued tokens, so the
+// virtual KEY and BLOCK-MAPPING-START tokens cost nothing until needed. The
+// parser is an explicit state machine (no recursion) from tokens to events:
+// stream, document, mapping and sequence start and end, scalar and alias. The
+// composer builds nodes from the events with an explicit stack; it resolves
+// tags and plain scalars by the chosen schema, checks duplicate keys, applies
+// merge keys, and enforces the depth and node limits.
+//
+// A Document is an arena: every node of every document in one sequence,
+// named by its index. A collection lists its children's ids (a mapping as
+// key, value, key, value, ...), so an alias is just the id of its anchored
+// node, and a stream is a directed acyclic graph: an alias costs 4 bytes, and
+// a "billion laughs" input stays small. Everything that would expand aliases
+// (JSON output, `equal`, `expanded_size`) has a node budget. Scalar text,
+// tags and anchor names live in one byte buffer.
+//
+// The emitter walks each document once to count references, gives an anchor
+// to every collection reached more than once, and writes the rest of the
+// tree with quoting decided per string: plain when the text reads back as the
+// same string under the core and JSON schemas (and would not be misread by a
+// YAML 1.1 reader), single-quoted when printable, double-quoted otherwise,
+// and literal blocks for multi-line strings.
+//
+// Recursion is bounded by `hard_max_depth()` everywhere; no input traps.
+
+use std::Option
+use std::Result
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// The type of a node. `Missing` is what `kind` reports for an id that names no node, such as the -1 from a failed `get`. `Array` is a YAML sequence and `Map` a YAML mapping.
+pub enum Kind {
+    Missing,
+    Null,
+    Bool,
+    Integer,
+    Float,
+    String,
+    Array,
+    Map,
+}
+
+/// How a node was written in the source (the emitter chooses its own styles). `Any` is a built node. `Plain`, `SingleQuoted`, `DoubleQuoted`, `Literal` (`|`) and `Folded` (`>`) are scalar styles; `Block` and `Flow` are collection styles.
+pub enum Style {
+    Any,
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    Literal,
+    Folded,
+    Block,
+    Flow,
+}
+
+/// Which plain scalars become something other than a string. `Core` is the YAML 1.2 core schema (`null`, `true`, `0x1f`, `.inf`, ...); `Json` accepts only the JSON spellings (`null`, `true`, `false`, JSON numbers); `Failsafe` makes every scalar a string. Under no schema are `yes`, `no`, `on` or `off` booleans.
+pub enum Schema {
+    Core,
+    Json,
+    Failsafe,
+}
+
+/// What `parse_with` does with a mapping that has two equal scalar keys. `Reject` makes the document an error (`DuplicateKey`); `KeepAll` keeps every pair, in order, and `get` finds the first.
+pub enum Duplicates {
+    Reject,
+    KeepAll,
+}
+
+/// Why a YAML stream was rejected. The scanner and parser kinds carry libyaml's wording in `append_error`.
+pub enum ErrorKind {
+    TooLarge,
+    InvalidUtf8,
+    InvalidCharacter,
+    UnexpectedCharacter,
+    TabIndentation,
+    InvalidIndentation,
+    MappingValueNotAllowed,
+    BlockEntryNotAllowed,
+    MappingKeyNotAllowed,
+    MissingColon,
+    UnterminatedString,
+    InvalidEscape,
+    InvalidBlockScalar,
+    InvalidComment,
+    InvalidDirective,
+    DuplicateDirective,
+    UnsupportedVersion,
+    InvalidAnchor,
+    InvalidTag,
+    UndefinedTagHandle,
+    UnexpectedDocumentMarker,
+    ExpectedDocumentStart,
+    ExpectedNodeContent,
+    ExpectedBlockEntry,
+    ExpectedKey,
+    ExpectedFlowSequenceEnd,
+    ExpectedFlowMappingEnd,
+    UndefinedAlias,
+    RecursiveAlias,
+    DuplicateKey,
+    TagMismatch,
+    InvalidMerge,
+    TooDeep,
+    TooManyNodes,
+}
+
+/// A rejected YAML stream: the reason, the 1-based line, the 1-based column counted in bytes, and the 0-based byte offset where it was detected. `problem` selects the exact message `append_error` writes; `context` (0 for none) names what was being read, as libyaml does, and `context_line` and `context_column` say where that began.
+pub struct ParseError {
+    kind: ErrorKind,
+    line: i32,
+    column: i32,
+    offset: i32,
+    problem: i32,
+    context: i32,
+    context_line: i32,
+    context_column: i32,
+}
+
+/// What `parse_with` accepts and its limits. Start from `parse_options()` and change fields.
+pub struct ParseOptions {
+    schema: Schema,
+    merge_keys: bool,
+    duplicate_keys: Duplicates,
+    max_depth: i32,
+    max_nodes: i32,
+    max_input_len: i32,
+}
+
+/// One value in a `Document`. Read nodes through the accessor functions; the fields are an implementation detail and may change.
+pub struct Node {
+    kind: u8,
+    style: u8,
+    flags: u8,
+    text: i32,
+    tlen: i32,
+    ival: i64,
+    fval: f64,
+    kids: [i32],
+    tag: i32,
+    tag_len: i32,
+    anchor: i32,
+    anchor_len: i32,
+    line: i32,
+    col: i32,
+}
+
+/// A YAML stream: every node of every document in one arena, named by `i32` ids. The root of the first document is id 0; `document_root` gives the others. A node reached through several aliases is one node with one id, so the documents form a directed acyclic graph. Build one with `parse` or `new_document`; read and change it through the functions of this module, not through its fields.
+pub struct Document {
+    nodes: [Node],
+    text: bytes,
+    roots: [i32],
+}
+
+/// How `emit_with` writes YAML. Start from `emit_options()` and change fields. `indent` is the spaces per level (clamped to 2..9); `flow` writes every collection in flow style (`{a: 1, b: [x, y]}`); `indent_sequences` indents a block sequence under its key; `explicit_start` writes `---` before every document (it is always written when there are several); `literal_strings` writes multi-line strings as literal blocks (`|`) instead of double-quoted strings.
+pub struct EmitOptions {
+    indent: i32,
+    flow: bool,
+    indent_sequences: bool,
+    explicit_start: bool,
+    literal_strings: bool,
+}
+
+/// Why `emit`, `to_json` or another tree walk stopped. `MissingNode`: the id names no node. `TooDeep`: nesting beyond `hard_max_depth()`. `BudgetExceeded`: the walk visited more nodes than its budget, which happens when aliases make a small document expand to a huge tree.
+pub enum WalkError {
+    MissingNode,
+    TooDeep,
+    BudgetExceeded,
+}
+
+// ---------------------------------------------------------------------------
+// Limits and options
+// ---------------------------------------------------------------------------
+
+/// The default nesting limit of `parse`: 128 levels of collections. `ParseOptions.max_depth` can raise it up to `hard_max_depth()`.
+pub fn max_depth() -> i32 {
+    return 128
+}
+
+/// The deepest nesting any function here handles: 1000. `parse_with` clamps `max_depth` to it, and the tree walks (`emit`, `to_json`, `equal`) stop with `TooDeep` beyond it.
+pub fn hard_max_depth() -> i32 {
+    return 1000
+}
+
+/// The longest input `parse` accepts by default: 67108864 bytes (64 MiB).
+pub fn max_input_len() -> i32 {
+    return 67108864
+}
+
+/// The most nodes a document may hold by default: 16777216. Aliases do not add nodes.
+pub fn max_nodes() -> i32 {
+    return 16777216
+}
+
+/// The default budget of the walks that expand aliases (`to_json`, `to_json_pretty`, `equal`, `expanded_size`): 10000000 node visits. A node reached through several aliases is visited once per path, so a "billion laughs" document exhausts the budget instead of memory.
+pub fn walk_budget() -> i64 {
+    return 10000000
+}
+
+/// The default parse options: the YAML 1.2 core schema, merge keys (`<<`) off, duplicate keys rejected, and the limits `max_depth()`, `max_nodes()` and `max_input_len()`.
+pub fn parse_options() -> ParseOptions {
+    return ParseOptions {
+        schema: Schema::Core,
+        merge_keys: false,
+        duplicate_keys: Duplicates::Reject,
+        max_depth: max_depth(),
+        max_nodes: max_nodes(),
+        max_input_len: max_input_len(),
+    }
+}
+
+/// The default emit options: block style, two spaces per level, sequences indented under their key, no leading `---` for a single document, and multi-line strings as literal blocks.
+pub fn emit_options() -> EmitOptions {
+    return EmitOptions {
+        indent: 2,
+        flow: false,
+        indent_sequences: true,
+        explicit_start: false,
+        literal_strings: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Character classes
+// ---------------------------------------------------------------------------
+
+fn is_blank(c: u8) -> bool {
+    return c == ' ' || c == '\t'
+}
+
+fn is_break(c: u8) -> bool {
+    return c == '\n' || c == '\r'
+}
+
+// A blank, a line break or the end of the input (0: NUL cannot occur in validated input).
+fn is_blankz(c: u8) -> bool {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0
+}
+
+fn is_breakz(c: u8) -> bool {
+    return c == '\n' || c == '\r' || c == 0
+}
+
+fn is_flow_ind(c: u8) -> bool {
+    return c == ',' || c == '[' || c == ']' || c == '{' || c == '}'
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_alpha(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// A character of a tag handle or directive name: letter, digit, `-` (and `_`, as libyaml allows).
+fn is_word(c: u8) -> bool {
+    return is_alpha(c) || is_digit(c) || c == '-' || c == '_'
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        return (c - '0') as i32
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a') as i32 + 10
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A') as i32 + 10
+    }
+    return -1
+}
+
+// A character allowed in a tag URI besides `%XX` escapes.
+fn is_uri_char(c: u8) -> bool {
+    if is_alpha(c) || is_digit(c) {
+        return true
+    }
+    return c == '-' || c == '#' || c == ';' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' ||
+        c == '=' || c == '+' || c == '$' || c == ',' || c == '_' || c == '.' || c == '!' || c == '~' ||
+        c == '*' || c == '\'' || c == '(' || c == ')' || c == '[' || c == ']'
+}
+
+fn append_utf8(out: &mut bytes, cp: i32) {
+    if cp < 128 {
+        push(out, cp as u8)
+    } else {
+        if cp < 2048 {
+            push(out, (192 + (cp >> 6)) as u8)
+            push(out, (128 + (cp & 63)) as u8)
+        } else {
+            if cp < 65536 {
+                push(out, (224 + (cp >> 12)) as u8)
+                push(out, (128 + ((cp >> 6) & 63)) as u8)
+                push(out, (128 + (cp & 63)) as u8)
+            } else {
+                push(out, (240 + (cp >> 18)) as u8)
+                push(out, (128 + ((cp >> 12) & 63)) as u8)
+                push(out, (128 + ((cp >> 6) & 63)) as u8)
+                push(out, (128 + (cp & 63)) as u8)
+            }
+        }
+    }
+}
+
+// Checks that `b[from:to]` is UTF-8 made only of characters YAML allows
+// (tab, line breaks, printable characters). Returns -1 when it is, else
+// the offset of the first problem; `bad_char` tells the two problems apart.
+struct Utf8Check {
+    at: i32,
+    bad_char: bool,
+}
+
+fn check_text(b: &[u8], strict: bool) -> Utf8Check {
+    let n = len(b)
+    var i = 0
+    while i < n {
+        let c = b[i]
+        if c < 128 {
+            if strict && (c < 32 || c == 127) && c != '\t' && c != '\n' && c != '\r' {
+                return Utf8Check { at: i, bad_char: true }
+            }
+            i += 1
+            continue
+        }
+        var need = 0
+        var cp: i32 = 0
+        var min: i32 = 0
+        if c >= 194 && c <= 223 {
+            need = 1
+            cp = (c as i32) & 31
+            min = 128
+        } else {
+            if c >= 224 && c <= 239 {
+                need = 2
+                cp = (c as i32) & 15
+                min = 2048
+            } else {
+                if c >= 240 && c <= 244 {
+                    need = 3
+                    cp = (c as i32) & 7
+                    min = 65536
+                } else {
+                    return Utf8Check { at: i, bad_char: false }
+                }
+            }
+        }
+        if i + need >= n {
+            return Utf8Check { at: i, bad_char: false }
+        }
+        for k in 1..need + 1 {
+            let d = b[i + k]
+            if d < 128 || d > 191 {
+                return Utf8Check { at: i, bad_char: false }
+            }
+            cp = (cp << 6) | ((d as i32) & 63)
+        }
+        if cp < min || cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            return Utf8Check { at: i, bad_char: false }
+        }
+        if strict {
+            // C1 controls other than NEL, and the two non-characters.
+            if (cp >= 128 && cp <= 159 && cp != 133) || cp == 65534 || cp == 65535 {
+                return Utf8Check { at: i, bad_char: true }
+            }
+        }
+        i += need + 1
+    }
+    return Utf8Check { at: -1, bad_char: false }
+}
+
+// ---------------------------------------------------------------------------
+// Scanner and parser state
+// ---------------------------------------------------------------------------
+
+// Token kinds.
+fn tk_stream_end() -> u8 { return 1 }
+fn tk_version() -> u8 { return 2 }
+fn tk_tag_directive() -> u8 { return 3 }
+fn tk_reserved() -> u8 { return 4 }
+fn tk_doc_start() -> u8 { return 5 }
+fn tk_doc_end() -> u8 { return 6 }
+fn tk_block_seq_start() -> u8 { return 7 }
+fn tk_block_map_start() -> u8 { return 8 }
+fn tk_block_end() -> u8 { return 9 }
+fn tk_flow_seq_start() -> u8 { return 10 }
+fn tk_flow_seq_end() -> u8 { return 11 }
+fn tk_flow_map_start() -> u8 { return 12 }
+fn tk_flow_map_end() -> u8 { return 13 }
+fn tk_block_entry() -> u8 { return 14 }
+fn tk_flow_entry() -> u8 { return 15 }
+fn tk_key() -> u8 { return 16 }
+fn tk_value() -> u8 { return 17 }
+fn tk_alias() -> u8 { return 18 }
+fn tk_anchor() -> u8 { return 19 }
+fn tk_tag() -> u8 { return 20 }
+fn tk_scalar() -> u8 { return 21 }
+
+// Scalar styles, as stored in tokens, events and nodes.
+fn st_any() -> u8 { return 0 }
+fn st_plain() -> u8 { return 1 }
+fn st_single() -> u8 { return 2 }
+fn st_double() -> u8 { return 3 }
+fn st_literal() -> u8 { return 4 }
+fn st_folded() -> u8 { return 5 }
+fn st_block() -> u8 { return 6 }
+fn st_flow() -> u8 { return 7 }
+
+// A token. `pre` holds virtual tokens that precede it: bit 1 a KEY, bit 2 a
+// BLOCK-MAPPING-START before that KEY, bit 4 "may still become a key".
+// `a..b` and `c..d` are ranges of the pool (scalar value; anchor name; tag
+// handle and suffix; directive handle and prefix).
+struct Tok {
+    kind: u8,
+    style: u8,
+    pre: u8,
+    pos: i32,
+    line: i32,
+    col: i32,
+    a: i32,
+    b: i32,
+    c: i32,
+    d: i32,
+}
+
+struct SimpleKey {
+    possible: bool,
+    required: bool,
+    tabbed: bool,
+    tok: i32,
+    pos: i32,
+    line: i32,
+    col: i32,
+}
+
+struct Mark {
+    pos: i32,
+    line: i32,
+    col: i32,
+}
+
+// Event kinds.
+fn ev_none() -> u8 { return 0 }
+fn ev_stream_start() -> u8 { return 1 }
+fn ev_stream_end() -> u8 { return 2 }
+fn ev_doc_start() -> u8 { return 3 }
+fn ev_doc_end() -> u8 { return 4 }
+fn ev_alias() -> u8 { return 5 }
+fn ev_scalar() -> u8 { return 6 }
+fn ev_seq_start() -> u8 { return 7 }
+fn ev_seq_end() -> u8 { return 8 }
+fn ev_map_start() -> u8 { return 9 }
+fn ev_map_end() -> u8 { return 10 }
+
+// A parser event. Ranges are in the pool; -1 means absent. `implicit` is
+// "no --- / ..." for documents. `num` is the %YAML minor version (or -1) on
+// a document start.
+struct Ev {
+    kind: u8,
+    style: u8,
+    implicit: bool,
+    pos: i32,
+    line: i32,
+    col: i32,
+    aa: i32,
+    ab: i32,
+    ta: i32,
+    tb: i32,
+    va: i32,
+    vb: i32,
+    num: i32,
+}
+
+struct P {
+    src: bytes,
+    n: i32,
+    pos: i32,
+    line: i32,
+    col: i32,
+    pool: bytes,
+    toks: [Tok],
+    thead: i32,
+    tbase: i32,
+    started: bool,
+    ended: bool,
+    flow: i32,
+    flow_maps: bytes,
+    flow_marks: [Mark],
+    indent: i32,
+    indents: [i32],
+    key_kinds: [i32],
+    key_kind: i32,
+    allowed: bool,
+    keys: [SimpleKey],
+    nposs: i32,
+    key_line: i32,
+    key_low: i32,
+    last_json: bool,
+    first: bool,
+    fresh: bool,
+    tabbed: bool,
+    tab_carry: bool,
+    lead: i32,
+    max_depth: i32,
+    // parser
+    state: i32,
+    states: [i32],
+    marks: [Mark],
+    tagd: [i32],
+    doc_count: i32,
+    last_explicit_end: bool,
+    version: i32,
+    // error
+    err: i32,
+    epos: i32,
+    eline: i32,
+    ecol: i32,
+    ctx: i32,
+    cline: i32,
+    ccol: i32,
+}
+
+fn new_parser(input: &[u8], max_depth: i32) -> P {
+    var src: bytes = seq_new()
+    std::append_byte_slice(&mut src, input)
+    let n = len(src)
+    var start = 0
+    // A UTF-8 byte order mark at the very start is skipped.
+    if n >= 3 && src[0] == 239 && src[1] == 187 && src[2] == 191 {
+        start = 3
+    }
+    var md = max_depth
+    if md > hard_max_depth() {
+        md = hard_max_depth()
+    }
+    if md < 1 {
+        md = 1
+    }
+    return P {
+        src: src,
+        n: n,
+        pos: start,
+        line: 0,
+        col: 0,
+        pool: seq_new(),
+        toks: seq_new(),
+        thead: 0,
+        tbase: 0,
+        started: false,
+        ended: false,
+        flow: 0,
+        flow_maps: seq_new(),
+        flow_marks: seq_new(),
+        indent: -1,
+        indents: seq_new(),
+        key_kinds: seq_new(),
+        key_kind: 0,
+        allowed: false,
+        keys: seq_new(),
+        nposs: 0,
+        key_line: 0,
+        key_low: 0,
+        last_json: false,
+        first: true,
+        fresh: true,
+        tabbed: false,
+        tab_carry: false,
+        lead: 0,
+        max_depth: md,
+        state: 0,
+        states: seq_new(),
+        marks: seq_new(),
+        tagd: seq_new(),
+        doc_count: 0,
+        last_explicit_end: true,
+        version: -1,
+        err: 0,
+        epos: 0,
+        eline: 0,
+        ecol: 0,
+        ctx: 0,
+        cline: 0,
+        ccol: 0,
+    }
+}
+
+// Records the first error only.
+fn fail_at(p: &mut P, code: i32, pos: i32, line: i32, col: i32) {
+    if p.err == 0 {
+        p.err = code
+        p.epos = pos
+        p.eline = line
+        p.ecol = col
+    }
+}
+
+fn fail(p: &mut P, code: i32) {
+    let pos = p.pos
+    let line = p.line
+    let col = p.col
+    fail_at(p, code, pos, line, col)
+}
+
+// An error with a context ("while scanning a block scalar") that began at `m`.
+fn fail_ctx(p: &mut P, code: i32, ctx: i32, m: Mark) {
+    if p.err == 0 {
+        p.ctx = ctx
+        p.cline = m.line
+        p.ccol = m.col
+    }
+    fail(p, code)
+}
+
+fn fail_ctx_at(p: &mut P, code: i32, ctx: i32, m: Mark, at: Mark) {
+    if p.err == 0 {
+        p.ctx = ctx
+        p.cline = m.line
+        p.ccol = m.col
+    }
+    fail_at(p, code, at.pos, at.line, at.col)
+}
+
+fn mark(p: &P) -> Mark {
+    return Mark { pos: p.pos, line: p.line, col: p.col }
+}
+
+// The byte `k` after the current position, or 0 past the end.
+fn at(p: &P, k: i32) -> u8 {
+    let i = p.pos + k
+    if i < p.n {
+        return p.src[i]
+    }
+    return 0
+}
+
+fn adv(p: &mut P) {
+    p.pos += 1
+    p.col += 1
+}
+
+fn adv_n(p: &mut P, k: i32) {
+    p.pos += k
+    p.col += k
+}
+
+// Consumes one line break (LF, CRLF or CR) at the current position.
+fn skip_break(p: &mut P) {
+    if p.src[p.pos] == '\r' && at(p, 1) == '\n' {
+        p.pos += 2
+    } else {
+        p.pos += 1
+    }
+    p.line += 1
+    p.col = 0
+}
+
+// `---` or `...` followed by a blank, a break or the end, at the current position.
+fn at_doc_marker(p: &P) -> bool {
+    let c = at(p, 0)
+    if c != '-' && c != '.' {
+        return false
+    }
+    return at(p, 1) == c && at(p, 2) == c && is_blankz(at(p, 3))
+}
+
+fn push_tok(p: &mut P, kind: u8, m: Mark) {
+    push(p.toks, Tok { kind: kind, style: 0, pre: 0, pos: m.pos, line: m.line, col: m.col, a: 0, b: 0, c: 0, d: 0 })
+    p.last_json = kind == tk_flow_seq_end() || kind == tk_flow_map_end()
+}
+
+fn push_tok_full(p: &mut P, t: Tok) {
+    p.last_json = t.kind == tk_scalar() && (t.style == st_single() || t.style == st_double())
+    push(p.toks, t)
+}
+
+// ---------------------------------------------------------------------------
+// Scanner: simple keys and indentation
+// ---------------------------------------------------------------------------
+
+// Whether keys at the current flow level never go stale: inside a flow
+// mapping an implicit key may span lines and has no length limit.
+fn key_exempt(p: &P, level: i32) -> bool {
+    return level > 0 && p.flow_maps[level - 1] == 1
+}
+
+fn drop_key(p: &mut P, level: i32) {
+    if p.keys[level].possible {
+        p.keys[level].possible = false
+        let i = p.keys[level].tok - p.tbase
+        if i >= 0 && i < len(p.toks) {
+            p.toks[i].pre = p.toks[i].pre & 3
+        }
+        if !key_exempt(p, level) {
+            p.nposs -= 1
+        }
+    }
+}
+
+// Forgets possible keys that can no longer be keys: on an earlier line, or
+// more than 1024 bytes back. A required key that goes stale is an error.
+fn stale_keys(p: &mut P) {
+    if p.nposs == 0 {
+        return
+    }
+    if p.line == p.key_line && p.pos <= p.key_low + 1024 {
+        return
+    }
+    var level = len(p.keys) - 1
+    var left = p.nposs
+    var low = p.pos
+    while level >= 0 && left > 0 {
+        if p.keys[level].possible && !key_exempt(p, level) {
+            left -= 1
+            if p.keys[level].line < p.line || p.keys[level].pos + 1024 < p.pos {
+                if p.keys[level].required {
+                    let m = Mark { pos: p.keys[level].pos, line: p.keys[level].line, col: p.keys[level].col }
+                    fail_ctx(p, 12, 2, m)
+                }
+                drop_key(p, level)
+            } else {
+                if p.keys[level].pos < low {
+                    low = p.keys[level].pos
+                }
+            }
+        }
+        level -= 1
+    }
+    p.key_line = p.line
+    p.key_low = low
+}
+
+fn remove_key(p: &mut P) {
+    let level = len(p.keys) - 1
+    if p.keys[level].possible && p.keys[level].required {
+        let m = Mark { pos: p.keys[level].pos, line: p.keys[level].line, col: p.keys[level].col }
+        fail_ctx(p, 12, 2, m)
+    }
+    drop_key(p, level)
+}
+
+// Remembers that the token about to be pushed may turn out to be a key.
+fn save_key(p: &mut P) {
+    let required = p.flow == 0 && p.indent == p.col
+    if p.allowed {
+        remove_key(p)
+        let level = len(p.keys) - 1
+        p.keys[level] = SimpleKey {
+            possible: true,
+            required: required,
+            tabbed: p.tabbed && p.flow == 0,
+            tok: p.tbase + len(p.toks),
+            pos: p.pos,
+            line: p.line,
+            col: p.col,
+        }
+        if !key_exempt(p, level) {
+            if p.nposs == 0 {
+                p.key_line = p.line
+                p.key_low = p.pos
+            }
+            p.nposs += 1
+        }
+    }
+}
+
+// Marks the token just pushed as a pending key candidate, if `save_key` chose it.
+fn flag_key(p: &mut P) {
+    let level = len(p.keys) - 1
+    let i = len(p.toks) - 1
+    if p.keys[level].possible && p.keys[level].tok == p.tbase + i {
+        p.toks[i].pre = p.toks[i].pre | 4
+    }
+}
+
+fn depth_ok(p: &mut P) -> bool {
+    if len(p.indents) + p.flow >= p.max_depth {
+        fail(p, 49)
+        return false
+    }
+    return true
+}
+
+// Opens a block collection at `col` if it is deeper than the current one.
+// `tok` is -1 to push the start token now, or the queue index of a token
+// that the (virtual) BLOCK-MAPPING-START precedes.
+fn roll_indent(p: &mut P, col: i32, tok: i32, kind: u8, m: Mark) {
+    if p.flow > 0 {
+        return
+    }
+    if p.indent < col {
+        if !depth_ok(p) {
+            return
+        }
+        push(p.indents, p.indent)
+        push(p.key_kinds, p.key_kind)
+        p.key_kind = 0
+        p.indent = col
+        if tok < 0 {
+            push_tok(p, kind, m)
+        } else {
+            p.toks[tok].pre = p.toks[tok].pre | 2
+        }
+    }
+}
+
+fn unroll_indent(p: &mut P, col: i32) {
+    if p.flow > 0 {
+        return
+    }
+    while p.indent > col {
+        let m = mark(p)
+        push_tok(p, tk_block_end(), m)
+        match pop(p.indents) {
+            Some(v) => { p.indent = v }
+            None => { p.indent = -1 }
+        }
+        match pop(p.key_kinds) {
+            Some(v) => { p.key_kind = v }
+            None => { p.key_kind = 0 }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanner: tokens
+// ---------------------------------------------------------------------------
+
+// Skips white space, comments and line breaks up to the next token.
+fn scan_to_next_token(p: &mut P) {
+    p.tabbed = p.tab_carry
+    p.tab_carry = false
+    while true {
+        while at(p, 0) == ' ' {
+            adv(p)
+        }
+        if p.fresh {
+            p.lead = p.col
+            p.fresh = false
+        }
+        if at(p, 0) == '\t' {
+            if p.flow == 0 {
+                p.tabbed = true
+            }
+            while is_blank(at(p, 0)) {
+                adv(p)
+            }
+        }
+        let c = at(p, 0)
+        if c == '#' {
+            if p.pos > 0 {
+                let prev = p.src[p.pos - 1]
+                if !is_blank(prev) && !is_break(prev) {
+                    fail(p, 21)
+                    return
+                }
+            }
+            while !is_breakz(at(p, 0)) {
+                adv(p)
+            }
+        }
+        if is_break(at(p, 0)) {
+            skip_break(p)
+            p.first = true
+            p.fresh = true
+            p.tabbed = false
+            if p.flow == 0 {
+                p.allowed = true
+            }
+        } else {
+            return
+        }
+    }
+}
+
+fn fetch_stream_end(p: &mut P) {
+    if p.col != 0 {
+        p.col = 0
+        p.line += 1
+    }
+    unroll_indent(p, -1)
+    remove_key(p)
+    p.allowed = false
+    let m = mark(p)
+    push_tok(p, tk_stream_end(), m)
+    p.ended = true
+}
+
+// Appends src[a:b] to the pool.
+fn pool_src(p: &mut P, a: i32, b: i32) {
+    for i in a..b {
+        let ch = p.src[i]
+        push(p.pool, ch)
+    }
+}
+
+// Reads tag URI characters into the pool, decoding %XX. `shorthand`
+// excludes `!` and the flow indicators. Returns false on an error.
+fn scan_uri(p: &mut P, shorthand: bool, ctx: i32, m: Mark) -> bool {
+    let from = len(p.pool)
+    while true {
+        let c = at(p, 0)
+        if c == '%' {
+            let h = hex_val(at(p, 1))
+            let l = hex_val(at(p, 2))
+            if h < 0 || l < 0 {
+                fail_ctx(p, 34, ctx, m)
+                return false
+            }
+            push(p.pool, (h * 16 + l) as u8)
+            adv_n(p, 3)
+            continue
+        }
+        if !is_uri_char(c) {
+            break
+        }
+        if shorthand && (c == '!' || is_flow_ind(c)) {
+            break
+        }
+        push(p.pool, c)
+        adv(p)
+    }
+    // The decoded bytes must be UTF-8.
+    var bad = false
+    {
+        let to = len(p.pool)
+        let chk = check_text(p.pool[from:to], false)
+        bad = chk.at >= 0
+    }
+    if bad {
+        fail_ctx(p, 34, ctx, m)
+        return false
+    }
+    return true
+}
+
+fn scan_directive(p: &mut P) {
+    let m = mark(p)
+    adv(p)
+    let name_from = p.pos
+    while !is_blankz(at(p, 0)) {
+        adv(p)
+    }
+    let name_to = p.pos
+    if name_to == name_from || !is_blankz(at(p, 0)) {
+        fail_ctx(p, 22, 3, m)
+        return
+    }
+    var is_yaml = false
+    var is_tag = false
+    {
+        let name = p.src[name_from:name_to]
+        is_yaml = std::bytes_eq_str(name, "YAML")
+        is_tag = std::bytes_eq_str(name, "TAG")
+    }
+    var t = Tok { kind: tk_reserved(), style: 0, pre: 0, pos: m.pos, line: m.line, col: m.col, a: 0, b: 0, c: 0, d: 0 }
+    if is_yaml {
+        while is_blank(at(p, 0)) {
+            adv(p)
+        }
+        var major = 0
+        var digits = 0
+        while is_digit(at(p, 0)) && digits < 9 {
+            major = major * 10 + (at(p, 0) - '0') as i32
+            digits += 1
+            adv(p)
+        }
+        if digits == 0 || at(p, 0) != '.' {
+            fail_ctx(p, 23, 3, m)
+            return
+        }
+        adv(p)
+        var minor = 0
+        digits = 0
+        while is_digit(at(p, 0)) && digits < 9 {
+            minor = minor * 10 + (at(p, 0) - '0') as i32
+            digits += 1
+            adv(p)
+        }
+        if digits == 0 || is_digit(at(p, 0)) {
+            fail_ctx(p, 23, 3, m)
+            return
+        }
+        t.kind = tk_version()
+        t.a = major
+        t.b = minor
+    } else {
+        if is_tag {
+            while is_blank(at(p, 0)) {
+                adv(p)
+            }
+            // The handle: `!`, `!!` or `!word!`.
+            if at(p, 0) != '!' {
+                fail_ctx(p, 31, 3, m)
+                return
+            }
+            var k = 1
+            while is_word(at(p, k)) {
+                k += 1
+            }
+            if at(p, k) == '!' {
+                k += 1
+            } else {
+                if k != 1 {
+                    fail_ctx(p, 31, 3, m)
+                    return
+                }
+            }
+            t.a = len(p.pool)
+            let hp = p.pos
+            pool_src(p, hp, hp + k)
+            t.b = len(p.pool)
+            adv_n(p, k)
+            if !is_blank(at(p, 0)) {
+                fail_ctx(p, 24, 3, m)
+                return
+            }
+            while is_blank(at(p, 0)) {
+                adv(p)
+            }
+            t.c = len(p.pool)
+            if !scan_uri(p, false, 3, m) {
+                return
+            }
+            t.d = len(p.pool)
+            if t.d == t.c {
+                fail_ctx(p, 33, 3, m)
+                return
+            }
+            if !is_blankz(at(p, 0)) {
+                fail_ctx(p, 24, 3, m)
+                return
+            }
+            t.kind = tk_tag_directive()
+        } else {
+            // A reserved directive: ignored, with its parameters.
+            while !is_breakz(at(p, 0)) {
+                if at(p, 0) == '#' && is_blank(p.src[p.pos - 1]) {
+                    break
+                }
+                adv(p)
+            }
+        }
+    }
+    var had_blank = false
+    while is_blank(at(p, 0)) {
+        had_blank = true
+        adv(p)
+    }
+    if at(p, 0) == '#' {
+        if !had_blank && !is_blank(p.src[p.pos - 1]) {
+            fail_ctx(p, 21, 3, m)
+            return
+        }
+        while !is_breakz(at(p, 0)) {
+            adv(p)
+        }
+    }
+    if !is_breakz(at(p, 0)) {
+        fail_ctx(p, 25, 3, m)
+        return
+    }
+    push_tok_full(p, t)
+}
+
+fn scan_anchor(p: &mut P, kind: u8) {
+    let m = mark(p)
+    adv(p)
+    let from = p.pos
+    while !is_blankz(at(p, 0)) && !is_flow_ind(at(p, 0)) {
+        adv(p)
+    }
+    let to = p.pos
+    var ctx = 6
+    if kind == tk_alias() {
+        ctx = 7
+    }
+    if to == from {
+        fail_ctx(p, 30, ctx, m)
+        return
+    }
+    // Properties are separated from what follows by white space; in a flow
+    // collection `,`, `]` or `}` may end an empty node.
+    let nx = at(p, 0)
+    if !is_blankz(nx) && !(p.flow > 0 && (nx == ',' || nx == ']' || nx == '}')) {
+        fail_ctx(p, 59, ctx, m)
+        return
+    }
+    var t = Tok { kind: kind, style: 0, pre: 0, pos: m.pos, line: m.line, col: m.col, a: len(p.pool), b: 0, c: 0, d: 0 }
+    pool_src(p, from, to)
+    t.b = len(p.pool)
+    push_tok_full(p, t)
+}
+
+fn scan_tag(p: &mut P) {
+    let m = mark(p)
+    var t = Tok { kind: tk_tag(), style: 0, pre: 0, pos: m.pos, line: m.line, col: m.col, a: len(p.pool), b: len(p.pool), c: 0, d: 0 }
+    if at(p, 1) == '<' {
+        // Verbatim: !<uri>. The handle is empty.
+        adv_n(p, 2)
+        t.c = len(p.pool)
+        if !scan_uri(p, false, 8, m) {
+            return
+        }
+        t.d = len(p.pool)
+        if at(p, 0) != '>' {
+            fail_ctx(p, 32, 8, m)
+            return
+        }
+        if t.d == t.c {
+            fail_ctx(p, 33, 8, m)
+            return
+        }
+        adv(p)
+        t.style = 1
+    } else {
+        var k = 1
+        while is_word(at(p, k)) {
+            k += 1
+        }
+        if at(p, k) == '!' {
+            // A named or secondary handle: `!word!` or `!!`.
+            let hp = p.pos
+            pool_src(p, hp, hp + k + 1)
+            t.b = len(p.pool)
+            adv_n(p, k + 1)
+            t.c = len(p.pool)
+            if !scan_uri(p, true, 8, m) {
+                return
+            }
+            t.d = len(p.pool)
+            if t.d == t.c {
+                fail_ctx(p, 33, 8, m)
+                return
+            }
+        } else {
+            push(p.pool, '!')
+            t.b = len(p.pool)
+            adv(p)
+            t.c = len(p.pool)
+            if !scan_uri(p, true, 8, m) {
+                return
+            }
+            t.d = len(p.pool)
+        }
+    }
+    let c = at(p, 0)
+    if !is_blankz(c) && !(p.flow > 0 && (c == ',' || c == ']' || c == '}')) {
+        fail_ctx(p, 35, 8, m)
+        return
+    }
+    push_tok_full(p, t)
+}
+
+// Skips the empty lines of a block scalar whose content is indented by
+// `indent`, counting them. Stops at content, at a less indented line or at
+// the end of the input.
+fn block_breaks(p: &mut P, indent: i32) -> i32 {
+    var count = 0
+    while true {
+        while p.col < indent && at(p, 0) == ' ' {
+            adv(p)
+        }
+        if is_break(at(p, 0)) {
+            skip_break(p)
+            count += 1
+        } else {
+            return count
+        }
+    }
+    return count
+}
+
+fn scan_block_scalar(p: &mut P, literal: bool) {
+    let m = mark(p)
+    adv(p)
+    var chomp = 0
+    var inc = 0
+    var c = at(p, 0)
+    if c == '+' || c == '-' {
+        if c == '+' {
+            chomp = 1
+        } else {
+            chomp = -1
+        }
+        adv(p)
+        c = at(p, 0)
+        if is_digit(c) {
+            if c == '0' {
+                fail_ctx(p, 18, 9, m)
+                return
+            }
+            inc = (c - '0') as i32
+            adv(p)
+        }
+    } else {
+        if is_digit(c) {
+            if c == '0' {
+                fail_ctx(p, 18, 9, m)
+                return
+            }
+            inc = (c - '0') as i32
+            adv(p)
+            c = at(p, 0)
+            if c == '+' || c == '-' {
+                if c == '+' {
+                    chomp = 1
+                } else {
+                    chomp = -1
+                }
+                adv(p)
+            }
+        }
+    }
+    var had_blank = false
+    while is_blank(at(p, 0)) {
+        had_blank = true
+        adv(p)
+    }
+    if at(p, 0) == '#' {
+        if !had_blank {
+            fail_ctx(p, 21, 9, m)
+            return
+        }
+        while !is_breakz(at(p, 0)) {
+            adv(p)
+        }
+    }
+    if !is_breakz(at(p, 0)) {
+        fail_ctx(p, 19, 9, m)
+        return
+    }
+    var t = Tok { kind: tk_scalar(), style: st_folded(), pre: 0, pos: m.pos, line: m.line, col: m.col, a: len(p.pool), b: 0, c: 0, d: 0 }
+    if literal {
+        t.style = st_literal()
+    }
+    if is_break(at(p, 0)) {
+        skip_break(p)
+    }
+    var min_indent = p.indent + 1
+    if min_indent < 0 {
+        min_indent = 0
+    }
+    var indent = 0
+    var trailing = 0
+    var has_content = true
+    if inc > 0 {
+        if p.indent >= 0 {
+            indent = p.indent + inc
+        } else {
+            indent = inc
+        }
+        trailing = block_breaks(p, indent)
+    } else {
+        // Find the indentation of the first non-empty line.
+        var max_blank = 0
+        while true {
+            while at(p, 0) == ' ' {
+                adv(p)
+            }
+            if is_break(at(p, 0)) {
+                if p.col > max_blank {
+                    max_blank = p.col
+                }
+                skip_break(p)
+                trailing += 1
+            } else {
+                break
+            }
+        }
+        if p.pos >= p.n || p.col < min_indent {
+            has_content = false
+        } else {
+            if p.col < max_blank {
+                if at(p, 0) == '#' {
+                    has_content = false
+                } else {
+                    fail_ctx(p, 20, 9, m)
+                    return
+                }
+            } else {
+                indent = p.col
+            }
+        }
+    }
+    // The content lines.
+    var leading_break = false
+    var leading_blank = false
+    var any = false
+    while has_content && p.col == indent && p.pos < p.n {
+        if indent == 0 && at_doc_marker(p) {
+            break
+        }
+        let trailing_blank = is_blank(at(p, 0))
+        if !literal && leading_break && !leading_blank && !trailing_blank {
+            if trailing == 0 {
+                push(p.pool, ' ')
+            }
+        } else {
+            if leading_break {
+                push(p.pool, '\n')
+            }
+        }
+        leading_break = false
+        for i in 0..trailing {
+            push(p.pool, '\n')
+        }
+        trailing = 0
+        leading_blank = is_blank(at(p, 0))
+        let from = p.pos
+        while !is_breakz(at(p, 0)) {
+            adv(p)
+        }
+        let to = p.pos
+        pool_src(p, from, to)
+        any = true
+        if p.pos < p.n {
+            skip_break(p)
+            leading_break = true
+        } else {
+            // The last line ends the input without a line break, so there
+            // is no final line break to keep (b-chomped-last is end-of-input).
+            leading_break = false
+            break
+        }
+        trailing = block_breaks(p, indent)
+    }
+    if chomp != -1 && leading_break {
+        push(p.pool, '\n')
+    }
+    if chomp == 1 {
+        for i in 0..trailing {
+            push(p.pool, '\n')
+        }
+    }
+    t.b = len(p.pool)
+    push_tok_full(p, t)
+    p.first = true
+    p.fresh = true
+    p.tabbed = false
+}
+
+// A continuation line of a multi-line flow scalar must be indented more
+// than the enclosing block collection. `lead` is its count of leading spaces.
+fn check_continuation(p: &mut P, lead: i32, m: Mark) -> bool {
+    if lead <= p.indent && !is_breakz(at(p, 0)) {
+        fail_ctx(p, 8, 10, m)
+        return false
+    }
+    return true
+}
+
+fn scan_escape(p: &mut P, m: Mark) -> bool {
+    // At the character after the backslash.
+    let c = at(p, 0)
+    var hexlen = 0
+    if c == '0' {
+        push(p.pool, 0)
+    } else {
+        if c == 'a' {
+            push(p.pool, 7)
+        } else {
+            if c == 'b' {
+                push(p.pool, 8)
+            } else {
+                if c == 't' || c == '\t' {
+                    push(p.pool, 9)
+                } else {
+                    if c == 'n' {
+                        push(p.pool, 10)
+                    } else {
+                        if c == 'v' {
+                            push(p.pool, 11)
+                        } else {
+                            if c == 'f' {
+                                push(p.pool, 12)
+                            } else {
+                                if c == 'r' {
+                                    push(p.pool, 13)
+                                } else {
+                                    if c == 'e' {
+                                        push(p.pool, 27)
+                                    } else {
+                                        if c == ' ' || c == '"' || c == '/' || c == '\\' {
+                                            push(p.pool, c)
+                                        } else {
+                                            if c == 'N' {
+                                                append_utf8(&mut p.pool, 133)
+                                            } else {
+                                                if c == '_' {
+                                                    append_utf8(&mut p.pool, 160)
+                                                } else {
+                                                    if c == 'L' {
+                                                        append_utf8(&mut p.pool, 8232)
+                                                    } else {
+                                                        if c == 'P' {
+                                                            append_utf8(&mut p.pool, 8233)
+                                                        } else {
+                                                            if c == 'x' {
+                                                                hexlen = 2
+                                                            } else {
+                                                                if c == 'u' {
+                                                                    hexlen = 4
+                                                                } else {
+                                                                    if c == 'U' {
+                                                                        hexlen = 8
+                                                                    } else {
+                                                                        fail_ctx(p, 15, 10, m)
+                                                                        return false
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    adv(p)
+    if hexlen > 0 {
+        var cp: i64 = 0
+        for k in 0..hexlen {
+            let h = hex_val(at(p, k))
+            if h < 0 {
+                fail_ctx(p, 16, 10, m)
+                return false
+            }
+            cp = cp * 16 + (h as i64)
+        }
+        if cp > 1114111 || (cp >= 55296 && cp <= 57343) {
+            fail_ctx(p, 17, 10, m)
+            return false
+        }
+        append_utf8(&mut p.pool, cp as i32)
+        adv_n(p, hexlen)
+    }
+    return true
+}
+
+fn scan_flow_scalar(p: &mut P, single: bool) {
+    let m = mark(p)
+    var quote: u8 = '"'
+    var style = st_double()
+    if single {
+        quote = '\''
+        style = st_single()
+    }
+    var t = Tok { kind: tk_scalar(), style: style, pre: 0, pos: m.pos, line: m.line, col: m.col, a: len(p.pool), b: 0, c: 0, d: 0 }
+    adv(p)
+    while true {
+        if p.col == 0 && at_doc_marker(p) {
+            fail_ctx(p, 14, 10, m)
+            return
+        }
+        if p.pos >= p.n {
+            fail_ctx(p, 13, 10, m)
+            return
+        }
+        var leading_blanks = false
+        var has_break = false
+        // Non-blank characters.
+        while !is_blankz(at(p, 0)) {
+            let c = at(p, 0)
+            if single && c == '\'' && at(p, 1) == '\'' {
+                push(p.pool, '\'')
+                adv_n(p, 2)
+                continue
+            }
+            if c == quote {
+                break
+            }
+            if !single && c == '\\' {
+                if is_break(at(p, 1)) {
+                    adv(p)
+                    skip_break(p)
+                    leading_blanks = true
+                    break
+                }
+                adv(p)
+                if !scan_escape(p, m) {
+                    return
+                }
+                continue
+            }
+            push(p.pool, c)
+            adv(p)
+        }
+        if at(p, 0) == quote && !leading_blanks {
+            break
+        }
+        // Blanks and line breaks.
+        let ws_from = p.pos
+        var ws_to = p.pos
+        var breaks = 0
+        var lead = 0
+        var only_spaces = true
+        while is_blank(at(p, 0)) || is_break(at(p, 0)) {
+            if is_blank(at(p, 0)) {
+                if leading_blanks {
+                    if only_spaces && at(p, 0) == ' ' {
+                        lead += 1
+                    } else {
+                        only_spaces = false
+                    }
+                }
+                adv(p)
+                if !leading_blanks {
+                    ws_to = p.pos
+                }
+            } else {
+                skip_break(p)
+                lead = 0
+                only_spaces = true
+                if !leading_blanks {
+                    leading_blanks = true
+                    has_break = true
+                } else {
+                    breaks += 1
+                }
+            }
+        }
+        if leading_blanks {
+            if p.col == 0 && at_doc_marker(p) {
+                fail_ctx(p, 14, 10, m)
+                return
+            }
+            if p.pos >= p.n {
+                fail_ctx(p, 13, 10, m)
+                return
+            }
+            if !check_continuation(p, lead, m) {
+                return
+            }
+            if has_break && breaks == 0 {
+                push(p.pool, ' ')
+            }
+            for i in 0..breaks {
+                push(p.pool, '\n')
+            }
+        } else {
+            pool_src(p, ws_from, ws_to)
+        }
+    }
+    adv(p)
+    t.b = len(p.pool)
+    push_tok_full(p, t)
+}
+
+fn scan_plain_scalar(p: &mut P) {
+    let m = mark(p)
+    var t = Tok { kind: tk_scalar(), style: st_plain(), pre: 0, pos: m.pos, line: m.line, col: m.col, a: len(p.pool), b: 0, c: 0, d: 0 }
+    let indent = p.indent + 1
+    var leading_blanks = false
+    var has_break = false
+    var breaks = 0
+    var ws_from = p.pos
+    var ws_to = p.pos
+    var lead = 0
+    var saw_tab = false
+    while true {
+        if p.col == 0 && at_doc_marker(p) {
+            break
+        }
+        if at(p, 0) == '#' {
+            break
+        }
+        if leading_blanks && p.flow > 0 && lead <= p.indent && !is_blankz(at(p, 0)) {
+            // A continuation line inside a flow collection that is not indented enough.
+            flow_indent_fail(p)
+            return
+        }
+        var wrote = false
+        while !is_blankz(at(p, 0)) {
+            let c = at(p, 0)
+            if c == ':' {
+                let nx = at(p, 1)
+                if is_blankz(nx) || (p.flow > 0 && is_flow_ind(nx)) {
+                    break
+                }
+            }
+            if p.flow > 0 && is_flow_ind(c) {
+                break
+            }
+            if !wrote {
+                // Join with what came before.
+                if leading_blanks {
+                    if has_break && breaks == 0 {
+                        push(p.pool, ' ')
+                    }
+                    for i in 0..breaks {
+                        push(p.pool, '\n')
+                    }
+                } else {
+                    pool_src(p, ws_from, ws_to)
+                }
+                leading_blanks = false
+                has_break = false
+                breaks = 0
+                wrote = true
+            }
+            push(p.pool, c)
+            adv(p)
+        }
+        if !wrote && !leading_blanks {
+            // Stopped at an indicator right after white space, or at the very start.
+            break
+        }
+        if !wrote {
+            break
+        }
+        if !is_blank(at(p, 0)) && !is_break(at(p, 0)) {
+            break
+        }
+        // Blanks and line breaks.
+        ws_from = p.pos
+        ws_to = p.pos
+        while is_blank(at(p, 0)) || is_break(at(p, 0)) {
+            if is_blank(at(p, 0)) {
+                if leading_blanks && p.col < indent && at(p, 0) == '\t' {
+                    // A tab where indentation is expected is fine only on a blank or comment line.
+                    var k = 0
+                    while is_blank(at(p, k)) {
+                        k += 1
+                    }
+                    if !is_breakz(at(p, k)) && at(p, k) != '#' {
+                        fail_ctx(p, 6, 11, m)
+                        return
+                    }
+                }
+                if leading_blanks {
+                    if at(p, 0) == ' ' && !saw_tab {
+                        lead += 1
+                    } else {
+                        saw_tab = true
+                    }
+                }
+                adv(p)
+                if !leading_blanks {
+                    ws_to = p.pos
+                }
+            } else {
+                skip_break(p)
+                lead = 0
+                saw_tab = false
+                if !leading_blanks {
+                    leading_blanks = true
+                    has_break = true
+                } else {
+                    breaks += 1
+                }
+            }
+        }
+        if p.flow == 0 && p.col < indent {
+            break
+        }
+    }
+    t.b = len(p.pool)
+    push_tok_full(p, t)
+    if leading_blanks {
+        // The scalar ended on an earlier line; the scanner now stands at
+        // the first non-blank of a later one.
+        p.allowed = p.flow == 0
+        p.first = true
+        p.fresh = false
+        p.lead = lead
+        p.tab_carry = saw_tab && p.flow == 0
+    }
+}
+
+fn fetch_flow_start(p: &mut P, kind: u8) {
+    save_key(p)
+    if !depth_ok(p) {
+        return
+    }
+    let m = mark(p)
+    push_tok(p, kind, m)
+    flag_key(p)
+    p.flow += 1
+    if kind == tk_flow_map_start() {
+        push(p.flow_maps, 1)
+    } else {
+        push(p.flow_maps, 0)
+    }
+    push(p.keys, SimpleKey { possible: false, required: false, tabbed: false, tok: 0, pos: 0, line: 0, col: 0 })
+    push(p.flow_marks, m)
+    p.allowed = true
+    adv(p)
+}
+
+// A line inside a flow collection that is not indented more than the
+// enclosing block: usually a missing `]` or `}`. The context is the collection.
+fn flow_indent_fail(p: &mut P) {
+    let n = len(p.flow_marks)
+    if n == 0 {
+        fail(p, 7)
+        return
+    }
+    let m = p.flow_marks[n - 1]
+    var ctx = 14
+    if p.flow_maps[len(p.flow_maps) - 1] == 1 {
+        ctx = 15
+    }
+    fail_ctx(p, 7, ctx, m)
+}
+
+fn fetch_flow_end(p: &mut P, kind: u8) {
+    remove_key(p)
+    if p.flow > 0 {
+        p.flow -= 1
+        let k = pop(p.keys)
+        let f = pop(p.flow_maps)
+        let fm = pop(p.flow_marks)
+    }
+    p.allowed = false
+    let m = mark(p)
+    adv(p)
+    push_tok(p, kind, m)
+}
+
+fn fetch_value(p: &mut P) {
+    let level = len(p.keys) - 1
+    let m = mark(p)
+    if p.keys[level].possible {
+        let sk = p.keys[level]
+        let i = sk.tok - p.tbase
+        if sk.tabbed {
+            fail_at(p, 5, sk.pos, sk.line, sk.col)
+            return
+        }
+        p.toks[i].pre = p.toks[i].pre | 1
+        let km = Mark { pos: sk.pos, line: sk.line, col: sk.col }
+        roll_indent(p, sk.col, i, tk_block_map_start(), km)
+        if p.flow == 0 {
+            p.key_kind = 2
+        }
+        // The key is used: clear it without the "required" check.
+        p.keys[level].required = false
+        drop_key(p, level)
+        p.allowed = false
+    } else {
+        if p.flow == 0 {
+            if !p.allowed {
+                fail(p, 9)
+                return
+            }
+            if p.tabbed {
+                fail(p, 5)
+                return
+            }
+            roll_indent(p, m.col, -1, tk_block_map_start(), m)
+            // After `? key`, the value may be a compact collection (`: - a`);
+            // after an empty implicit key it may not (YAML 1.2, 8.2.2).
+            p.allowed = p.key_kind == 1
+            p.key_kind = 2
+        } else {
+            p.allowed = false
+        }
+    }
+    adv(p)
+    push_tok(p, tk_value(), m)
+}
+
+// Scans one more token (sometimes two or three) into the queue.
+fn fetch_next(p: &mut P) {
+    if !p.started {
+        p.started = true
+        p.allowed = true
+        push(p.keys, SimpleKey { possible: false, required: false, tabbed: false, tok: 0, pos: 0, line: 0, col: 0 })
+        return
+    }
+    scan_to_next_token(p)
+    if p.err != 0 {
+        return
+    }
+    stale_keys(p)
+    let col0 = p.col
+    unroll_indent(p, col0)
+    if p.pos >= p.n {
+        fetch_stream_end(p)
+        return
+    }
+    let c = at(p, 0)
+    let c1 = at(p, 1)
+    let first = p.first
+    p.first = false
+    let m = mark(p)
+    if p.col == 0 && c == '%' {
+        unroll_indent(p, -1)
+        remove_key(p)
+        p.allowed = false
+        scan_directive(p)
+        return
+    }
+    if p.col == 0 && at_doc_marker(p) {
+        unroll_indent(p, -1)
+        remove_key(p)
+        p.allowed = false
+        adv_n(p, 3)
+        if c == '-' {
+            push_tok(p, tk_doc_start(), m)
+        } else {
+            push_tok(p, tk_doc_end(), m)
+            // Only a comment may follow `...` on its line.
+            while is_blank(at(p, 0)) {
+                adv(p)
+            }
+            if !is_breakz(at(p, 0)) && at(p, 0) != '#' {
+                fail(p, 51)
+            }
+        }
+        return
+    }
+    if first {
+        if p.flow > 0 {
+            if p.lead <= p.indent {
+                flow_indent_fail(p)
+                return
+            }
+        } else {
+            if p.tabbed && p.lead <= p.indent {
+                fail(p, 5)
+                return
+            }
+        }
+    }
+    if c == '[' {
+        fetch_flow_start(p, tk_flow_seq_start())
+        return
+    }
+    if c == '{' {
+        fetch_flow_start(p, tk_flow_map_start())
+        return
+    }
+    if c == ']' {
+        fetch_flow_end(p, tk_flow_seq_end())
+        return
+    }
+    if c == '}' {
+        fetch_flow_end(p, tk_flow_map_end())
+        return
+    }
+    if c == ',' {
+        remove_key(p)
+        p.allowed = true
+        adv(p)
+        push_tok(p, tk_flow_entry(), m)
+        return
+    }
+    if c == '-' && is_blankz(c1) {
+        if p.flow == 0 {
+            if !p.allowed {
+                fail(p, 10)
+                return
+            }
+            if p.tabbed {
+                fail(p, 5)
+                return
+            }
+            roll_indent(p, m.col, -1, tk_block_seq_start(), m)
+        }
+        remove_key(p)
+        p.allowed = true
+        adv(p)
+        push_tok(p, tk_block_entry(), m)
+        return
+    }
+    if c == '?' && is_blankz(c1) {
+        if p.flow == 0 {
+            if !p.allowed {
+                fail(p, 11)
+                return
+            }
+            if p.tabbed {
+                fail(p, 5)
+                return
+            }
+            roll_indent(p, m.col, -1, tk_block_map_start(), m)
+            p.key_kind = 1
+        }
+        remove_key(p)
+        p.allowed = p.flow == 0
+        adv(p)
+        push_tok(p, tk_key(), m)
+        return
+    }
+    if c == ':' && (is_blankz(c1) || (p.flow > 0 && (is_flow_ind(c1) || p.last_json))) {
+        fetch_value(p)
+        return
+    }
+    if c == '*' || c == '&' {
+        save_key(p)
+        p.allowed = false
+        if c == '*' {
+            scan_anchor(p, tk_alias())
+        } else {
+            scan_anchor(p, tk_anchor())
+        }
+        if p.err == 0 {
+            flag_key(p)
+        }
+        return
+    }
+    if c == '!' {
+        save_key(p)
+        p.allowed = false
+        scan_tag(p)
+        if p.err == 0 {
+            flag_key(p)
+        }
+        return
+    }
+    if (c == '|' || c == '>') && p.flow == 0 {
+        remove_key(p)
+        p.allowed = true
+        scan_block_scalar(p, c == '|')
+        return
+    }
+    if c == '\'' || c == '"' {
+        save_key(p)
+        p.allowed = false
+        scan_flow_scalar(p, c == '\'')
+        if p.err == 0 {
+            flag_key(p)
+        }
+        return
+    }
+    var plain = false
+    if c == '-' || c == '?' || c == ':' {
+        plain = !is_blankz(c1) && (p.flow == 0 || !is_flow_ind(c1))
+    } else {
+        plain = !(c == ',' || c == '[' || c == ']' || c == '{' || c == '}' || c == '#' || c == '&' || c == '*' ||
+            c == '!' || c == '|' || c == '>' || c == '\'' || c == '"' || c == '%' || c == '@' || c == '`')
+    }
+    if plain {
+        save_key(p)
+        p.allowed = false
+        scan_plain_scalar(p)
+        if p.err == 0 {
+            flag_key(p)
+        }
+        return
+    }
+    let here = mark(p)
+    fail_ctx(p, 4, 1, here)
+}
+
+// Makes sure the token at the head of the queue is final: present, and no
+// longer a candidate for becoming a key.
+fn ensure_token(p: &mut P) -> bool {
+    while p.err == 0 {
+        var need = false
+        if p.thead >= len(p.toks) {
+            need = true
+        } else {
+            if (p.toks[p.thead].pre & 4) != 0 {
+                stale_keys(p)
+                need = (p.toks[p.thead].pre & 4) != 0
+            }
+        }
+        if !need {
+            return true
+        }
+        if p.ended {
+            // Nothing more to scan: pending candidates are final.
+            if p.thead < len(p.toks) {
+                return true
+            }
+            return false
+        }
+        fetch_next(p)
+    }
+    return false
+}
+
+// The kind of the next token, virtual tokens included; 0 after an error.
+fn peek(p: &mut P) -> u8 {
+    if !ensure_token(p) {
+        return 0
+    }
+    let pre = p.toks[p.thead].pre
+    if (pre & 2) != 0 {
+        return tk_block_map_start()
+    }
+    if (pre & 1) != 0 {
+        return tk_key()
+    }
+    return p.toks[p.thead].kind
+}
+
+// The next token itself (its mark, for a virtual one). Call after `peek`.
+fn cur(p: &P) -> Tok {
+    if p.thead < len(p.toks) {
+        return p.toks[p.thead]
+    }
+    return Tok { kind: 0, style: 0, pre: 0, pos: p.pos, line: p.line, col: p.col, a: 0, b: 0, c: 0, d: 0 }
+}
+
+fn cur_mark(p: &P) -> Mark {
+    let t = cur(p)
+    return Mark { pos: t.pos, line: t.line, col: t.col }
+}
+
+// Consumes the token `peek` reported.
+fn skip_tok(p: &mut P) {
+    if p.thead >= len(p.toks) {
+        return
+    }
+    let pre = p.toks[p.thead].pre
+    if (pre & 2) != 0 {
+        p.toks[p.thead].pre = pre & 5
+        return
+    }
+    if (pre & 1) != 0 {
+        p.toks[p.thead].pre = pre & 4
+        return
+    }
+    p.thead += 1
+    // Drop consumed tokens now and then, so the queue stays short.
+    if p.thead >= 4096 && p.thead * 2 >= len(p.toks) {
+        var rest: [Tok] = seq_new()
+        for i in p.thead..len(p.toks) {
+            push(rest, p.toks[i])
+        }
+        p.tbase += p.thead
+        p.thead = 0
+        p.toks = rest
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser: tokens to events
+// ---------------------------------------------------------------------------
+
+fn ps_stream_start() -> i32 { return 0 }
+fn ps_implicit_document_start() -> i32 { return 1 }
+fn ps_document_start() -> i32 { return 2 }
+fn ps_document_content() -> i32 { return 3 }
+fn ps_document_end() -> i32 { return 4 }
+fn ps_block_node() -> i32 { return 5 }
+fn ps_block_sequence_first_entry() -> i32 { return 6 }
+fn ps_block_sequence_entry() -> i32 { return 7 }
+fn ps_indentless_sequence_entry() -> i32 { return 8 }
+fn ps_block_mapping_first_key() -> i32 { return 9 }
+fn ps_block_mapping_key() -> i32 { return 10 }
+fn ps_block_mapping_value() -> i32 { return 11 }
+fn ps_flow_sequence_first_entry() -> i32 { return 12 }
+fn ps_flow_sequence_entry() -> i32 { return 13 }
+fn ps_flow_sequence_entry_mapping_key() -> i32 { return 14 }
+fn ps_flow_sequence_entry_mapping_value() -> i32 { return 15 }
+fn ps_flow_sequence_entry_mapping_end() -> i32 { return 16 }
+fn ps_flow_mapping_first_key() -> i32 { return 17 }
+fn ps_flow_mapping_key() -> i32 { return 18 }
+fn ps_flow_mapping_value() -> i32 { return 19 }
+fn ps_flow_mapping_empty_value() -> i32 { return 20 }
+fn ps_end() -> i32 { return 21 }
+
+fn no_event() -> Ev {
+    return Ev { kind: ev_none(), style: 0, implicit: false, pos: 0, line: 0, col: 0, aa: -1, ab: -1, ta: -1, tb: -1, va: -1, vb: -1, num: -1 }
+}
+
+fn event_at(kind: u8, m: Mark) -> Ev {
+    return Ev { kind: kind, style: 0, implicit: false, pos: m.pos, line: m.line, col: m.col, aa: -1, ab: -1, ta: -1, tb: -1, va: -1, vb: -1, num: -1 }
+}
+
+fn pop_state(p: &mut P) {
+    match pop(p.states) {
+        Some(s) => { p.state = s }
+        None => { p.state = ps_end() }
+    }
+}
+
+fn pop_mark(p: &mut P) -> Mark {
+    match pop(p.marks) {
+        Some(m) => { return m }
+        None => { return Mark { pos: 0, line: 0, col: 0 } }
+    }
+}
+
+fn top_mark(p: &P) -> Mark {
+    let n = len(p.marks)
+    if n > 0 {
+        return p.marks[n - 1]
+    }
+    return Mark { pos: 0, line: 0, col: 0 }
+}
+
+// An empty plain scalar at `m`.
+fn empty_scalar(m: Mark) -> Ev {
+    var e = event_at(ev_scalar(), m)
+    e.style = st_plain()
+    e.implicit = true
+    e.va = 0
+    e.vb = 0
+    return e
+}
+
+// Reads the directives before a document and resets the tag handles.
+fn process_directives(p: &mut P) -> bool {
+    p.tagd = seq_new()
+    p.version = -1
+    var seen_version = false
+    var any = false
+    while true {
+        let k = peek(p)
+        if k == 0 {
+            return false
+        }
+        if k != tk_version() && k != tk_tag_directive() && k != tk_reserved() {
+            break
+        }
+        let t = cur(p)
+        let m = cur_mark(p)
+        if !any && p.doc_count > 0 && !p.last_explicit_end {
+            // A directive needs the previous document to be closed with `...`.
+            fail_at(p, 52, m.pos, m.line, m.col)
+            return false
+        }
+        any = true
+        if k == tk_version() {
+            if seen_version {
+                fail_at(p, 27, m.pos, m.line, m.col)
+                return false
+            }
+            if t.a != 1 {
+                fail_at(p, 29, m.pos, m.line, m.col)
+                return false
+            }
+            seen_version = true
+            p.version = t.b
+        }
+        if k == tk_tag_directive() {
+            // Duplicate handles are an error.
+            var i = 0
+            while i < len(p.tagd) {
+                var same = false
+                {
+                    let ha = p.tagd[i]
+                    let hb = p.tagd[i + 1]
+                    same = std::bytes_eq(p.pool[ha:hb], p.pool[t.a:t.b])
+                }
+                if same {
+                    fail_at(p, 28, m.pos, m.line, m.col)
+                    return false
+                }
+                i += 4
+            }
+            push(p.tagd, t.a)
+            push(p.tagd, t.b)
+            push(p.tagd, t.c)
+            push(p.tagd, t.d)
+        }
+        skip_tok(p)
+    }
+    if any && peek(p) != tk_doc_start() {
+        if p.err == 0 {
+            let m = cur_mark(p)
+            fail_at(p, 37, m.pos, m.line, m.col)
+        }
+        return false
+    }
+    return p.err == 0
+}
+
+// Resolves the tag token `t` into a full tag in the pool; the range goes into `e.ta..e.tb`.
+fn resolve_tag(p: &mut P, t: Tok, e: &mut Ev) -> bool {
+    let from = len(p.pool)
+    if t.style == 1 {
+        // Verbatim.
+        e.ta = t.c
+        e.tb = t.d
+        return true
+    }
+    let hlen = t.b - t.a
+    var prefix_a = -1
+    var prefix_b = -1
+    var i = 0
+    while i < len(p.tagd) {
+        var same = false
+        {
+            let ha = p.tagd[i]
+            let hb = p.tagd[i + 1]
+            same = std::bytes_eq(p.pool[ha:hb], p.pool[t.a:t.b])
+        }
+        if same {
+            prefix_a = p.tagd[i + 2]
+            prefix_b = p.tagd[i + 3]
+        }
+        i += 4
+    }
+    if prefix_a >= 0 {
+        for k in prefix_a..prefix_b {
+            let ch = p.pool[k]
+            push(p.pool, ch)
+        }
+    } else {
+        if hlen == 1 {
+            push(p.pool, '!')
+        } else {
+            if hlen == 2 {
+                std::append_str(&mut p.pool, "tag:yaml.org,2002:")
+            } else {
+                fail_at(p, 36, t.pos, t.line, t.col)
+                return false
+            }
+        }
+    }
+    for k in t.c..t.d {
+        let ch = p.pool[k]
+        push(p.pool, ch)
+    }
+    e.ta = from
+    e.tb = len(p.pool)
+    return true
+}
+
+fn parse_node(p: &mut P, block: bool, indentless: bool) -> Ev {
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    let start = cur_mark(p)
+    if k == tk_alias() {
+        let t = cur(p)
+        var e = event_at(ev_alias(), start)
+        e.aa = t.a
+        e.ab = t.b
+        skip_tok(p)
+        pop_state(p)
+        return e
+    }
+    var e = event_at(ev_scalar(), start)
+    var have_anchor = false
+    var have_tag = false
+    var tag_tok = cur(p)
+    var prop_line = -1
+    while k == tk_anchor() || k == tk_tag() {
+        let t = cur(p)
+        prop_line = t.line
+        if k == tk_anchor() {
+            if have_anchor {
+                fail_at(p, 56, t.pos, t.line, t.col)
+                return no_event()
+            }
+            have_anchor = true
+            e.aa = t.a
+            e.ab = t.b
+        } else {
+            if have_tag {
+                fail_at(p, 57, t.pos, t.line, t.col)
+                return no_event()
+            }
+            have_tag = true
+            tag_tok = t
+        }
+        skip_tok(p)
+        k = peek(p)
+        if k == 0 {
+            return no_event()
+        }
+    }
+    if have_tag {
+        if !resolve_tag(p, tag_tok, &mut e) {
+            return no_event()
+        }
+    }
+    let t = cur(p)
+    let m = cur_mark(p)
+    if (have_anchor || have_tag) && k == tk_alias() {
+        fail_at(p, 58, m.pos, m.line, m.col)
+        return no_event()
+    }
+    if indentless && k == tk_block_entry() {
+        e.kind = ev_seq_start()
+        e.style = st_block()
+        p.state = ps_indentless_sequence_entry()
+        return e
+    }
+    if k == tk_scalar() {
+        e.style = t.style
+        e.va = t.a
+        e.vb = t.b
+        e.implicit = !have_tag
+        skip_tok(p)
+        pop_state(p)
+        return e
+    }
+    if k == tk_flow_seq_start() {
+        e.kind = ev_seq_start()
+        e.style = st_flow()
+        p.state = ps_flow_sequence_first_entry()
+        return e
+    }
+    if k == tk_flow_map_start() {
+        e.kind = ev_map_start()
+        e.style = st_flow()
+        p.state = ps_flow_mapping_first_key()
+        return e
+    }
+    if block && k == tk_block_seq_start() {
+        e.kind = ev_seq_start()
+        e.style = st_block()
+        p.state = ps_block_sequence_first_entry()
+        return e
+    }
+    if block && k == tk_block_map_start() {
+        e.kind = ev_map_start()
+        e.style = st_block()
+        p.state = ps_block_mapping_first_key()
+        return e
+    }
+    if have_anchor || have_tag {
+        e.style = st_plain()
+        e.va = 0
+        e.vb = 0
+        e.implicit = !have_tag
+        pop_state(p)
+        return e
+    }
+    var ctx = 17
+    if block {
+        ctx = 16
+    }
+    fail_ctx_at(p, 38, ctx, start, m)
+    return no_event()
+}
+
+fn parse_document_start(p: &mut P, implicit: bool) -> Ev {
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    {
+        while k == tk_doc_end() {
+            skip_tok(p)
+            p.last_explicit_end = true
+            k = peek(p)
+            if k == 0 {
+                return no_event()
+            }
+        }
+    }
+    let m = cur_mark(p)
+    let bare_ok = implicit || p.last_explicit_end
+    if bare_ok && k != tk_version() && k != tk_tag_directive() && k != tk_reserved() && k != tk_doc_start() && k != tk_stream_end() {
+        p.tagd = seq_new()
+        p.version = -1
+        push(p.states, ps_document_end())
+        p.state = ps_block_node()
+        var e = event_at(ev_doc_start(), m)
+        e.implicit = true
+        p.doc_count += 1
+        return e
+    }
+    if k != tk_stream_end() {
+        if !process_directives(p) {
+            return no_event()
+        }
+        k = peek(p)
+        if k != tk_doc_start() {
+            if p.err == 0 {
+                let here = cur_mark(p)
+                fail_at(p, 37, here.pos, here.line, here.col)
+            }
+            return no_event()
+        }
+        let dm = cur_mark(p)
+        push(p.states, ps_document_end())
+        p.state = ps_document_content()
+        var e = event_at(ev_doc_start(), dm)
+        e.implicit = false
+        e.num = p.version
+        skip_tok(p)
+        p.doc_count += 1
+        return e
+    }
+    skip_tok(p)
+    p.state = ps_end()
+    return event_at(ev_stream_end(), m)
+}
+
+fn parse_document_content(p: &mut P) -> Ev {
+    let k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    if k == tk_version() || k == tk_tag_directive() || k == tk_reserved() || k == tk_doc_start() || k == tk_doc_end() || k == tk_stream_end() {
+        let m = cur_mark(p)
+        pop_state(p)
+        return empty_scalar(m)
+    }
+    return parse_node(p, true, false)
+}
+
+fn parse_document_end(p: &mut P) -> Ev {
+    let k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    let m = cur_mark(p)
+    var e = event_at(ev_doc_end(), m)
+    e.implicit = true
+    p.last_explicit_end = false
+    if k == tk_doc_end() {
+        skip_tok(p)
+        e.implicit = false
+        p.last_explicit_end = true
+    } else {
+        if k != tk_doc_start() && k != tk_stream_end() && k != tk_version() && k != tk_tag_directive() && k != tk_reserved() {
+            fail_at(p, 37, m.pos, m.line, m.col)
+            return no_event()
+        }
+    }
+    p.state = ps_document_start()
+    return e
+}
+
+fn parse_block_sequence_entry(p: &mut P, first: bool) -> Ev {
+    if first {
+        let m0 = cur_mark(p)
+        push(p.marks, m0)
+        skip_tok(p)
+    }
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    let m = cur_mark(p)
+    if k == tk_block_entry() {
+        skip_tok(p)
+        k = peek(p)
+        if k == 0 {
+            return no_event()
+        }
+        if k != tk_block_entry() && k != tk_block_end() {
+            push(p.states, ps_block_sequence_entry())
+            return parse_node(p, true, false)
+        }
+        p.state = ps_block_sequence_entry()
+        let em = cur_mark(p)
+        return empty_scalar(em)
+    }
+    if k == tk_block_end() {
+        pop_state(p)
+        let d = pop_mark(p)
+        skip_tok(p)
+        return event_at(ev_seq_end(), m)
+    }
+    let cm = top_mark(p)
+    fail_ctx_at(p, 39, 13, cm, m)
+    return no_event()
+}
+
+fn parse_indentless_sequence_entry(p: &mut P) -> Ev {
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    let m = cur_mark(p)
+    if k == tk_block_entry() {
+        skip_tok(p)
+        k = peek(p)
+        if k == 0 {
+            return no_event()
+        }
+        if k != tk_block_entry() && k != tk_key() && k != tk_value() && k != tk_block_end() {
+            push(p.states, ps_indentless_sequence_entry())
+            return parse_node(p, true, false)
+        }
+        p.state = ps_indentless_sequence_entry()
+        let em = cur_mark(p)
+        return empty_scalar(em)
+    }
+    pop_state(p)
+    return event_at(ev_seq_end(), m)
+}
+
+fn parse_block_mapping_key(p: &mut P, first: bool) -> Ev {
+    if first {
+        let m0 = cur_mark(p)
+        push(p.marks, m0)
+        skip_tok(p)
+    }
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    let m = cur_mark(p)
+    if k == tk_key() {
+        skip_tok(p)
+        k = peek(p)
+        if k == 0 {
+            return no_event()
+        }
+        if k != tk_key() && k != tk_value() && k != tk_block_end() {
+            push(p.states, ps_block_mapping_value())
+            return parse_node(p, true, true)
+        }
+        p.state = ps_block_mapping_value()
+        let em = cur_mark(p)
+        return empty_scalar(em)
+    }
+    if k == tk_value() {
+        // A value with no key: the key is empty.
+        p.state = ps_block_mapping_value()
+        return empty_scalar(m)
+    }
+    if k == tk_block_end() {
+        pop_state(p)
+        let d = pop_mark(p)
+        skip_tok(p)
+        return event_at(ev_map_end(), m)
+    }
+    let cm = top_mark(p)
+    fail_ctx_at(p, 40, 12, cm, m)
+    return no_event()
+}
+
+fn parse_block_mapping_value(p: &mut P) -> Ev {
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    let m = cur_mark(p)
+    if k == tk_value() {
+        skip_tok(p)
+        k = peek(p)
+        if k == 0 {
+            return no_event()
+        }
+        if k != tk_key() && k != tk_value() && k != tk_block_end() {
+            push(p.states, ps_block_mapping_key())
+            return parse_node(p, true, true)
+        }
+        p.state = ps_block_mapping_key()
+        let em = cur_mark(p)
+        return empty_scalar(em)
+    }
+    p.state = ps_block_mapping_key()
+    return empty_scalar(m)
+}
+
+fn parse_flow_sequence_entry(p: &mut P, first: bool) -> Ev {
+    if first {
+        let m0 = cur_mark(p)
+        push(p.marks, m0)
+        skip_tok(p)
+    }
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    if k != tk_flow_seq_end() {
+        if !first {
+            if k == tk_flow_entry() {
+                skip_tok(p)
+                k = peek(p)
+                if k == 0 {
+                    return no_event()
+                }
+            } else {
+                let cm = top_mark(p)
+                let m = cur_mark(p)
+                fail_ctx_at(p, 41, 14, cm, m)
+                return no_event()
+            }
+        }
+        if k == tk_key() || k == tk_value() {
+            let m = cur_mark(p)
+            p.state = ps_flow_sequence_entry_mapping_key()
+            var e = event_at(ev_map_start(), m)
+            e.style = st_flow()
+            e.implicit = true
+            if k == tk_key() {
+                skip_tok(p)
+            }
+            return e
+        }
+        if k != tk_flow_seq_end() {
+            push(p.states, ps_flow_sequence_entry())
+            return parse_node(p, false, false)
+        }
+    }
+    let m = cur_mark(p)
+    pop_state(p)
+    let d = pop_mark(p)
+    skip_tok(p)
+    return event_at(ev_seq_end(), m)
+}
+
+fn parse_flow_sequence_entry_mapping_key(p: &mut P) -> Ev {
+    let k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    if k != tk_value() && k != tk_flow_entry() && k != tk_flow_seq_end() {
+        push(p.states, ps_flow_sequence_entry_mapping_value())
+        return parse_node(p, false, false)
+    }
+    let m = cur_mark(p)
+    p.state = ps_flow_sequence_entry_mapping_value()
+    return empty_scalar(m)
+}
+
+fn parse_flow_sequence_entry_mapping_value(p: &mut P) -> Ev {
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    if k == tk_value() {
+        skip_tok(p)
+        k = peek(p)
+        if k == 0 {
+            return no_event()
+        }
+        if k != tk_flow_entry() && k != tk_flow_seq_end() {
+            push(p.states, ps_flow_sequence_entry_mapping_end())
+            return parse_node(p, false, false)
+        }
+    }
+    let m = cur_mark(p)
+    p.state = ps_flow_sequence_entry_mapping_end()
+    return empty_scalar(m)
+}
+
+fn parse_flow_mapping_key(p: &mut P, first: bool) -> Ev {
+    if first {
+        let m0 = cur_mark(p)
+        push(p.marks, m0)
+        skip_tok(p)
+    }
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    if k != tk_flow_map_end() {
+        if !first {
+            if k == tk_flow_entry() {
+                skip_tok(p)
+                k = peek(p)
+                if k == 0 {
+                    return no_event()
+                }
+            } else {
+                let cm = top_mark(p)
+                let m = cur_mark(p)
+                fail_ctx_at(p, 42, 15, cm, m)
+                return no_event()
+            }
+        }
+        if k == tk_key() {
+            skip_tok(p)
+            k = peek(p)
+            if k == 0 {
+                return no_event()
+            }
+            if k != tk_value() && k != tk_flow_entry() && k != tk_flow_map_end() {
+                push(p.states, ps_flow_mapping_value())
+                return parse_node(p, false, false)
+            }
+            let m = cur_mark(p)
+            p.state = ps_flow_mapping_value()
+            return empty_scalar(m)
+        }
+        if k == tk_value() {
+            let m = cur_mark(p)
+            p.state = ps_flow_mapping_value()
+            return empty_scalar(m)
+        }
+        if k != tk_flow_map_end() {
+            push(p.states, ps_flow_mapping_empty_value())
+            return parse_node(p, false, false)
+        }
+    }
+    let m = cur_mark(p)
+    pop_state(p)
+    let d = pop_mark(p)
+    skip_tok(p)
+    return event_at(ev_map_end(), m)
+}
+
+fn parse_flow_mapping_value(p: &mut P, empty: bool) -> Ev {
+    var k = peek(p)
+    if k == 0 {
+        return no_event()
+    }
+    let m = cur_mark(p)
+    if empty {
+        p.state = ps_flow_mapping_key()
+        return empty_scalar(m)
+    }
+    if k == tk_value() {
+        skip_tok(p)
+        k = peek(p)
+        if k == 0 {
+            return no_event()
+        }
+        if k != tk_flow_entry() && k != tk_flow_map_end() {
+            push(p.states, ps_flow_mapping_key())
+            return parse_node(p, false, false)
+        }
+    }
+    let em = cur_mark(p)
+    p.state = ps_flow_mapping_key()
+    return empty_scalar(em)
+}
+
+// The next event; kind 0 (and `p.err` set) on an error, or after the stream end.
+fn next_event(p: &mut P) -> Ev {
+    if p.err != 0 || p.state == ps_end() {
+        return no_event()
+    }
+    let s = p.state
+    var e = no_event()
+    if s == ps_stream_start() {
+        p.state = ps_implicit_document_start()
+        e = event_at(ev_stream_start(), Mark { pos: 0, line: 0, col: 0 })
+    } else {
+        if s == ps_implicit_document_start() {
+            e = parse_document_start(p, true)
+        } else {
+            if s == ps_document_start() {
+                e = parse_document_start(p, false)
+            } else {
+                if s == ps_document_content() {
+                    e = parse_document_content(p)
+                } else {
+                    if s == ps_document_end() {
+                        e = parse_document_end(p)
+                    } else {
+                        e = next_event_2(p, s)
+                    }
+                }
+            }
+        }
+    }
+    if p.err != 0 {
+        return no_event()
+    }
+    return e
+}
+
+fn next_event_2(p: &mut P, s: i32) -> Ev {
+    if s == ps_block_node() {
+        return parse_node(p, true, false)
+    }
+    if s == ps_block_sequence_first_entry() {
+        return parse_block_sequence_entry(p, true)
+    }
+    if s == ps_block_sequence_entry() {
+        return parse_block_sequence_entry(p, false)
+    }
+    if s == ps_indentless_sequence_entry() {
+        return parse_indentless_sequence_entry(p)
+    }
+    if s == ps_block_mapping_first_key() {
+        return parse_block_mapping_key(p, true)
+    }
+    if s == ps_block_mapping_key() {
+        return parse_block_mapping_key(p, false)
+    }
+    if s == ps_block_mapping_value() {
+        return parse_block_mapping_value(p)
+    }
+    if s == ps_flow_sequence_first_entry() {
+        return parse_flow_sequence_entry(p, true)
+    }
+    if s == ps_flow_sequence_entry() {
+        return parse_flow_sequence_entry(p, false)
+    }
+    if s == ps_flow_sequence_entry_mapping_key() {
+        return parse_flow_sequence_entry_mapping_key(p)
+    }
+    if s == ps_flow_sequence_entry_mapping_value() {
+        return parse_flow_sequence_entry_mapping_value(p)
+    }
+    if s == ps_flow_sequence_entry_mapping_end() {
+        p.state = ps_flow_sequence_entry()
+        let k = peek(p)
+        if k == 0 {
+            return no_event()
+        }
+        let m = cur_mark(p)
+        return event_at(ev_map_end(), m)
+    }
+    if s == ps_flow_mapping_first_key() {
+        return parse_flow_mapping_key(p, true)
+    }
+    if s == ps_flow_mapping_key() {
+        return parse_flow_mapping_key(p, false)
+    }
+    if s == ps_flow_mapping_value() {
+        return parse_flow_mapping_value(p, false)
+    }
+    if s == ps_flow_mapping_empty_value() {
+        return parse_flow_mapping_value(p, true)
+    }
+    return no_event()
+}
+
+// ---------------------------------------------------------------------------
+// Event dump (yaml-test-suite notation)
+// ---------------------------------------------------------------------------
+
+fn append_escaped_event_text(out: &mut bytes, b: &[u8]) {
+    for c in b {
+        let ch = c
+        if ch == '\\' {
+            std::append_str(out, "\\\\")
+        } else {
+            if ch == '\n' {
+                std::append_str(out, "\\n")
+            } else {
+                if ch == '\t' {
+                    std::append_str(out, "\\t")
+                } else {
+                    if ch == '\r' {
+                        std::append_str(out, "\\r")
+                    } else {
+                        if ch == 8 {
+                            std::append_str(out, "\\b")
+                        } else {
+                            if ch == 0 {
+                                std::append_str(out, "\\0")
+                            } else {
+                                push(out, ch)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn append_event_props(out: &mut bytes, p: &P, e: Ev) {
+    if e.aa >= 0 {
+        std::append_str(out, " &")
+        std::append_byte_slice(out, p.pool[e.aa:e.ab])
+    }
+    if e.ta >= 0 {
+        std::append_str(out, " <")
+        std::append_byte_slice(out, p.pool[e.ta:e.tb])
+        push(out, '>')
+    }
+}
+
+/// Writes the parser's event stream for `input` to `out` in the notation of the yaml-test-suite (`+STR`, `+DOC ---`, `+MAP {}`, `=VAL &a <tag> :text`, `=ALI *a`, ...), one event per line. Returns the error if the stream is malformed; the events before it are still written.
+pub fn append_events(input: &[u8], out: &mut bytes) -> Result<bool, ParseError> {
+    var p = new_parser(input, max_depth())
+    let pre = precheck(input, max_input_len())
+    if pre.err != 0 {
+        p.err = pre.err
+        p.epos = pre.epos
+        p.eline = pre.eline
+        p.ecol = pre.ecol
+        return Result::Err(make_error(&p))
+    }
+    while true {
+        let e = next_event(&mut p)
+        let k = e.kind
+        if k == ev_none() {
+            break
+        }
+        if k == ev_stream_start() {
+            std::append_str(out, "+STR\n")
+        }
+        if k == ev_stream_end() {
+            std::append_str(out, "-STR\n")
+        }
+        if k == ev_doc_start() {
+            std::append_str(out, "+DOC")
+            if !e.implicit {
+                std::append_str(out, " ---")
+            }
+            push(out, '\n')
+        }
+        if k == ev_doc_end() {
+            std::append_str(out, "-DOC")
+            if !e.implicit {
+                std::append_str(out, " ...")
+            }
+            push(out, '\n')
+        }
+        if k == ev_seq_start() || k == ev_map_start() {
+            if k == ev_seq_start() {
+                std::append_str(out, "+SEQ")
+                if e.style == st_flow() {
+                    std::append_str(out, " []")
+                }
+            } else {
+                std::append_str(out, "+MAP")
+                if e.style == st_flow() {
+                    std::append_str(out, " {}")
+                }
+            }
+            append_event_props(out, &p, e)
+            push(out, '\n')
+        }
+        if k == ev_seq_end() {
+            std::append_str(out, "-SEQ\n")
+        }
+        if k == ev_map_end() {
+            std::append_str(out, "-MAP\n")
+        }
+        if k == ev_alias() {
+            std::append_str(out, "=ALI *")
+            std::append_byte_slice(out, p.pool[e.aa:e.ab])
+            push(out, '\n')
+        }
+        if k == ev_scalar() {
+            std::append_str(out, "=VAL")
+            append_event_props(out, &p, e)
+            push(out, ' ')
+            let s = e.style
+            if s == st_single() {
+                push(out, '\'')
+            } else {
+                if s == st_double() {
+                    push(out, '"')
+                } else {
+                    if s == st_literal() {
+                        push(out, '|')
+                    } else {
+                        if s == st_folded() {
+                            push(out, '>')
+                        } else {
+                            push(out, ':')
+                        }
+                    }
+                }
+            }
+            append_escaped_event_text(out, p.pool[e.va:e.vb])
+            push(out, '\n')
+        }
+        if k == ev_stream_end() {
+            break
+        }
+    }
+    if p.err != 0 {
+        return Result::Err(make_error(&p))
+    }
+    return Result::Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+// Error codes (the `problem` of a ParseError) and their kinds.
+fn error_kind(code: i32) -> ErrorKind {
+    if code == 1 { return ErrorKind::TooLarge }
+    if code == 2 { return ErrorKind::InvalidUtf8 }
+    if code == 3 { return ErrorKind::InvalidCharacter }
+    if code == 4 || code == 51 { return ErrorKind::UnexpectedCharacter }
+    if code == 5 || code == 6 { return ErrorKind::TabIndentation }
+    if code == 7 || code == 8 || code == 20 { return ErrorKind::InvalidIndentation }
+    if code == 9 { return ErrorKind::MappingValueNotAllowed }
+    if code == 10 { return ErrorKind::BlockEntryNotAllowed }
+    if code == 11 { return ErrorKind::MappingKeyNotAllowed }
+    if code == 12 { return ErrorKind::MissingColon }
+    if code == 13 { return ErrorKind::UnterminatedString }
+    if code == 14 { return ErrorKind::UnexpectedDocumentMarker }
+    if code == 15 || code == 16 || code == 17 { return ErrorKind::InvalidEscape }
+    if code == 18 || code == 19 { return ErrorKind::InvalidBlockScalar }
+    if code == 21 { return ErrorKind::InvalidComment }
+    if code == 22 || code == 23 || code == 24 || code == 25 || code == 52 { return ErrorKind::InvalidDirective }
+    if code == 27 || code == 28 { return ErrorKind::DuplicateDirective }
+    if code == 29 { return ErrorKind::UnsupportedVersion }
+    if code == 30 || code == 56 || code == 58 || code == 59 { return ErrorKind::InvalidAnchor }
+    if code == 31 || code == 32 || code == 33 || code == 34 || code == 35 || code == 57 { return ErrorKind::InvalidTag }
+    if code == 36 { return ErrorKind::UndefinedTagHandle }
+    if code == 37 { return ErrorKind::ExpectedDocumentStart }
+    if code == 38 { return ErrorKind::ExpectedNodeContent }
+    if code == 39 { return ErrorKind::ExpectedBlockEntry }
+    if code == 40 { return ErrorKind::ExpectedKey }
+    if code == 41 { return ErrorKind::ExpectedFlowSequenceEnd }
+    if code == 42 { return ErrorKind::ExpectedFlowMappingEnd }
+    if code == 49 { return ErrorKind::TooDeep }
+    if code == 60 { return ErrorKind::UndefinedAlias }
+    if code == 61 { return ErrorKind::RecursiveAlias }
+    if code == 62 { return ErrorKind::DuplicateKey }
+    if code == 63 { return ErrorKind::TagMismatch }
+    if code == 64 { return ErrorKind::InvalidMerge }
+    return ErrorKind::TooManyNodes
+}
+
+fn problem_text(code: i32) -> str {
+    if code == 1 { return "the input is longer than the limit" }
+    if code == 2 { return "invalid UTF-8 octet sequence" }
+    if code == 3 { return "control characters are not allowed" }
+    if code == 4 { return "found character that cannot start any token" }
+    if code == 5 { return "found a tab character where an indentation space is expected" }
+    if code == 6 { return "found a tab character that violates indentation" }
+    if code == 7 { return "found a line inside a flow collection that is not indented enough (is a closing bracket missing?)" }
+    if code == 8 { return "found a continuation line that is not indented enough" }
+    if code == 9 { return "mapping values are not allowed in this context" }
+    if code == 10 { return "block sequence entries are not allowed in this context" }
+    if code == 11 { return "mapping keys are not allowed in this context" }
+    if code == 12 { return "could not find expected ':'" }
+    if code == 13 { return "found unexpected end of stream" }
+    if code == 14 { return "found unexpected document indicator" }
+    if code == 15 { return "found unknown escape character" }
+    if code == 16 { return "did not find expected hexdecimal number" }
+    if code == 17 { return "found invalid Unicode character escape code" }
+    if code == 18 { return "found an indentation indicator equal to 0" }
+    if code == 19 { return "did not find expected comment or line break" }
+    if code == 20 { return "found a leading empty line more indented than the content" }
+    if code == 21 { return "found a comment that is not preceded by white space" }
+    if code == 22 { return "did not find expected directive name" }
+    if code == 23 { return "did not find expected version number" }
+    if code == 24 { return "did not find expected whitespace" }
+    if code == 25 { return "did not find expected comment or line break" }
+    if code == 27 { return "found duplicate %YAML directive" }
+    if code == 28 { return "found duplicate %TAG directive" }
+    if code == 29 { return "found incompatible YAML document" }
+    if code == 30 { return "did not find expected alphabetic or numeric character" }
+    if code == 31 { return "did not find expected '!'" }
+    if code == 32 { return "did not find the expected '>'" }
+    if code == 33 { return "did not find expected tag URI" }
+    if code == 34 { return "found an invalid URI escape" }
+    if code == 35 { return "did not find expected whitespace or line break" }
+    if code == 36 { return "found undefined tag handle" }
+    if code == 37 { return "did not find expected <document start>" }
+    if code == 38 { return "did not find expected node content" }
+    if code == 39 { return "did not find expected '-' indicator" }
+    if code == 40 { return "did not find expected key" }
+    if code == 41 { return "did not find expected ',' or ']'" }
+    if code == 42 { return "did not find expected ',' or '}'" }
+    if code == 49 { return "exceeded the nesting limit" }
+    if code == 51 { return "found content after a document end marker" }
+    if code == 52 { return "found a directive after a document without a '...' end marker" }
+    if code == 56 { return "found a second anchor on one node" }
+    if code == 57 { return "found a second tag on one node" }
+    if code == 58 { return "found an anchor or a tag on an alias" }
+    if code == 59 { return "did not find expected whitespace or line break" }
+    if code == 60 { return "found undefined alias" }
+    if code == 61 { return "found an alias to a node that contains it" }
+    if code == 62 { return "found duplicate key" }
+    if code == 63 { return "found a value that does not match its tag" }
+    if code == 64 { return "found a merge key whose value is not a mapping or a sequence of mappings" }
+    if code == 65 { return "exceeded the node limit" }
+    return "unknown error"
+}
+
+fn context_text(ctx: i32) -> str {
+    if ctx == 1 { return "while scanning for the next token" }
+    if ctx == 2 { return "while scanning a simple key" }
+    if ctx == 3 { return "while scanning a directive" }
+    if ctx == 6 { return "while scanning an anchor" }
+    if ctx == 7 { return "while scanning an alias" }
+    if ctx == 8 { return "while scanning a tag" }
+    if ctx == 9 { return "while scanning a block scalar" }
+    if ctx == 10 { return "while scanning a quoted scalar" }
+    if ctx == 11 { return "while scanning a plain scalar" }
+    if ctx == 12 { return "while parsing a block mapping" }
+    if ctx == 13 { return "while parsing a block collection" }
+    if ctx == 14 { return "while parsing a flow sequence" }
+    if ctx == 15 { return "while parsing a flow mapping" }
+    if ctx == 16 { return "while parsing a block node" }
+    if ctx == 17 { return "while parsing a flow node" }
+    if ctx == 18 { return "while composing a mapping" }
+    if ctx == 19 { return "while composing a node" }
+    return ""
+}
+
+fn make_error(p: &P) -> ParseError {
+    var cl = 0
+    var cc = 0
+    if p.ctx != 0 {
+        cl = p.cline + 1
+        cc = p.ccol + 1
+    }
+    return ParseError {
+        kind: error_kind(p.err),
+        line: p.eline + 1,
+        column: p.ecol + 1,
+        offset: p.epos,
+        problem: p.err,
+        context: p.ctx,
+        context_line: cl,
+        context_column: cc,
+    }
+}
+
+/// Appends a one-line description of `e` in libyaml's words, such as `line 3, column 5: mapping values are not allowed in this context` or, with a context, `line 4, column 1: could not find expected ':' (while scanning a simple key at line 3, column 1)`.
+pub fn append_error(out: &mut bytes, e: ParseError) {
+    std::append_str(out, "line ")
+    std::append_i64_decimal(out, e.line as i64)
+    std::append_str(out, ", column ")
+    std::append_i64_decimal(out, e.column as i64)
+    std::append_str(out, ": ")
+    let msg = problem_text(e.problem)
+    std::append_str(out, &msg)
+    if e.context != 0 {
+        std::append_str(out, " (")
+        let c = context_text(e.context)
+        std::append_str(out, &c)
+        std::append_str(out, " at line ")
+        std::append_i64_decimal(out, e.context_line as i64)
+        std::append_str(out, ", column ")
+        std::append_i64_decimal(out, e.context_column as i64)
+        push(out, ')')
+    }
+}
+
+/// A short, stable name for an error kind, such as `"MissingColon"`.
+pub fn error_kind_name(kind: ErrorKind) -> str {
+    match kind {
+        TooLarge => { return "TooLarge" }
+        InvalidUtf8 => { return "InvalidUtf8" }
+        InvalidCharacter => { return "InvalidCharacter" }
+        UnexpectedCharacter => { return "UnexpectedCharacter" }
+        TabIndentation => { return "TabIndentation" }
+        InvalidIndentation => { return "InvalidIndentation" }
+        MappingValueNotAllowed => { return "MappingValueNotAllowed" }
+        BlockEntryNotAllowed => { return "BlockEntryNotAllowed" }
+        MappingKeyNotAllowed => { return "MappingKeyNotAllowed" }
+        MissingColon => { return "MissingColon" }
+        UnterminatedString => { return "UnterminatedString" }
+        InvalidEscape => { return "InvalidEscape" }
+        InvalidBlockScalar => { return "InvalidBlockScalar" }
+        InvalidComment => { return "InvalidComment" }
+        InvalidDirective => { return "InvalidDirective" }
+        DuplicateDirective => { return "DuplicateDirective" }
+        UnsupportedVersion => { return "UnsupportedVersion" }
+        InvalidAnchor => { return "InvalidAnchor" }
+        InvalidTag => { return "InvalidTag" }
+        UndefinedTagHandle => { return "UndefinedTagHandle" }
+        UnexpectedDocumentMarker => { return "UnexpectedDocumentMarker" }
+        ExpectedDocumentStart => { return "ExpectedDocumentStart" }
+        ExpectedNodeContent => { return "ExpectedNodeContent" }
+        ExpectedBlockEntry => { return "ExpectedBlockEntry" }
+        ExpectedKey => { return "ExpectedKey" }
+        ExpectedFlowSequenceEnd => { return "ExpectedFlowSequenceEnd" }
+        ExpectedFlowMappingEnd => { return "ExpectedFlowMappingEnd" }
+        UndefinedAlias => { return "UndefinedAlias" }
+        RecursiveAlias => { return "RecursiveAlias" }
+        DuplicateKey => { return "DuplicateKey" }
+        TagMismatch => { return "TagMismatch" }
+        InvalidMerge => { return "InvalidMerge" }
+        TooDeep => { return "TooDeep" }
+        TooManyNodes => { return "TooManyNodes" }
+    }
+}
+
+// Size, UTF-8 and character checks done before scanning. Returns a parser
+// stub holding the error, if any.
+struct Pre {
+    err: i32,
+    epos: i32,
+    eline: i32,
+    ecol: i32,
+}
+
+fn locate(b: &[u8], off: i32) -> Mark {
+    var line = 0
+    var col = 0
+    var i = 0
+    while i < off && i < len(b) {
+        let c = b[i]
+        if c == '\n' || (c == '\r' && (i + 1 >= len(b) || b[i + 1] != '\n')) {
+            line += 1
+            col = 0
+        } else {
+            if c != '\r' {
+                col += 1
+            }
+        }
+        i += 1
+    }
+    return Mark { pos: off, line: line, col: col }
+}
+
+fn precheck(input: &[u8], limit: i32) -> Pre {
+    if len(input) > limit {
+        return Pre { err: 1, epos: 0, eline: 0, ecol: 0 }
+    }
+    let chk = check_text(input, true)
+    if chk.at >= 0 {
+        let m = locate(input, chk.at)
+        var code = 2
+        if chk.bad_char {
+            code = 3
+        }
+        return Pre { err: code, epos: m.pos, eline: m.line, ecol: m.col }
+    }
+    return Pre { err: 0, epos: 0, eline: 0, ecol: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------
+
+// Node kinds as stored.
+fn nk_null() -> u8 { return 1 }
+fn nk_bool() -> u8 { return 2 }
+fn nk_int() -> u8 { return 3 }
+fn nk_float() -> u8 { return 4 }
+fn nk_str() -> u8 { return 5 }
+fn nk_seq() -> u8 { return 6 }
+fn nk_map() -> u8 { return 7 }
+
+// Node flags.
+fn fl_tag() -> u8 { return 1 }      // has an explicit tag (tag..tag+tag_len)
+fn fl_big() -> u8 { return 2 }      // an integer outside the i64 range: only the text is exact
+fn fl_open() -> u8 { return 4 }     // a collection still being composed
+fn fl_core_tag() -> u8 { return 8 } // the explicit tag is one of the core tags or `!`
+
+fn blank_node(kind: u8, style: u8) -> Node {
+    return Node {
+        kind: kind,
+        style: style,
+        flags: 0,
+        text: 0,
+        tlen: 0,
+        ival: 0,
+        fval: 0.0,
+        kids: seq_new(),
+        tag: 0,
+        tag_len: 0,
+        anchor: 0,
+        anchor_len: 0,
+        line: -1,
+        col: 0,
+    }
+}
+
+fn valid_id(doc: &Document, id: i32) -> bool {
+    return id >= 0 && id < len(doc.nodes)
+}
+
+fn nkind(doc: &Document, id: i32) -> u8 {
+    if id >= 0 && id < len(doc.nodes) {
+        return doc.nodes[id].kind
+    }
+    return 0
+}
+
+// The text of node `id`: doc.text[a:b].
+fn text_of(doc: &Document, id: i32) -> Mark {
+    let a = doc.nodes[id].text
+    return Mark { pos: a, line: a + doc.nodes[id].tlen, col: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar resolution
+// ---------------------------------------------------------------------------
+
+fn i64_min() -> i64 {
+    let m: i64 = -9223372036854775807
+    return m - 1
+}
+
+struct Resolved {
+    kind: u8,
+    big: bool,
+    ival: i64,
+    fval: f64,
+}
+
+fn res(kind: u8) -> Resolved {
+    return Resolved { kind: kind, big: false, ival: 0, fval: 0.0 }
+}
+
+fn eq3(t: &[u8], a: &str, b: &str, c: &str) -> bool {
+    return std::bytes_eq_str(t, a) || std::bytes_eq_str(t, b) || std::bytes_eq_str(t, c)
+}
+
+fn is_core_null(t: &[u8]) -> bool {
+    return len(t) == 0 || std::bytes_eq_str(t, "~") || eq3(t, "null", "Null", "NULL")
+}
+
+// 1 for true, 0 for false, -1 for neither.
+fn core_bool(t: &[u8]) -> i32 {
+    if eq3(t, "true", "True", "TRUE") {
+        return 1
+    }
+    if eq3(t, "false", "False", "FALSE") {
+        return 0
+    }
+    return -1
+}
+
+// A core-schema integer: `[-+]?[0-9]+`, `0o[0-7]+` or `0x[0-9a-fA-F]+`. The
+// kind is 0 when `t` is not one; `big` when it does not fit in an i64.
+fn core_int(t: &[u8]) -> Resolved {
+    var r = res(0)
+    let n = len(t)
+    if n == 0 {
+        return r
+    }
+    var radix: i64 = 10
+    var i = 0
+    var neg = false
+    if n > 2 && t[0] == '0' && (t[1] == 'o' || t[1] == 'x') {
+        if t[1] == 'o' {
+            radix = 8
+        } else {
+            radix = 16
+        }
+        i = 2
+    } else {
+        if t[0] == '-' || t[0] == '+' {
+            neg = t[0] == '-'
+            i = 1
+        }
+    }
+    if i >= n {
+        return r
+    }
+    // Accumulate as a negative number, so that the i64 minimum fits.
+    var v: i64 = 0
+    var big = false
+    var fv: f64 = 0.0
+    while i < n {
+        let d = hex_val(t[i])
+        if d < 0 || (d as i64) >= radix {
+            return r
+        }
+        fv = fv * (radix as f64) + (d as f64)
+        if !big {
+            let lim = i64_min() / radix
+            if v < lim {
+                big = true
+            } else {
+                let nv = v * radix - (d as i64)
+                if nv > v * radix {
+                    big = true
+                } else {
+                    v = nv
+                }
+            }
+        }
+        i += 1
+    }
+    if !neg {
+        if v == i64_min() {
+            big = true
+        } else {
+            v = -v
+        }
+    } else {
+        fv = -fv
+    }
+    r.kind = nk_int()
+    r.big = big
+    r.ival = v
+    if big {
+        r.ival = 0
+    }
+    r.fval = fv
+    return r
+}
+
+// A core-schema float: `[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?`,
+// `[-+]?.inf` (three spellings) or `.nan` (three spellings).
+fn core_float(t: &[u8]) -> Resolved {
+    var r = res(0)
+    let n = len(t)
+    if n == 0 {
+        return r
+    }
+    var i = 0
+    var neg = false
+    if t[0] == '-' || t[0] == '+' {
+        neg = t[0] == '-'
+        i = 1
+    }
+    {
+        let rest = t[i:n]
+        if eq3(rest, ".inf", ".Inf", ".INF") {
+            r.kind = nk_float()
+            r.fval = 1.0 / 0.0
+            if neg {
+                r.fval = -1.0 / 0.0
+            }
+            return r
+        }
+        if i == 0 && eq3(rest, ".nan", ".NaN", ".NAN") {
+            r.kind = nk_float()
+            r.fval = 0.0 / 0.0
+            return r
+        }
+    }
+    // The digits, rewritten for parse_f64: "1." -> "1.0", ".5" -> "0.5".
+    var buf: bytes = seq_new()
+    if neg {
+        push(buf, '-')
+    }
+    var int_digits = 0
+    while i < n && is_digit(t[i]) {
+        push(buf, t[i])
+        int_digits += 1
+        i += 1
+    }
+    var frac_digits = 0
+    if i < n && t[i] == '.' {
+        if int_digits == 0 {
+            push(buf, '0')
+        }
+        push(buf, '.')
+        i += 1
+        while i < n && is_digit(t[i]) {
+            push(buf, t[i])
+            frac_digits += 1
+            i += 1
+        }
+        if frac_digits == 0 {
+            push(buf, '0')
+        }
+        if int_digits == 0 && frac_digits == 0 {
+            return r
+        }
+    } else {
+        if int_digits == 0 {
+            return r
+        }
+    }
+    if i < n && (t[i] == 'e' || t[i] == 'E') {
+        push(buf, 'e')
+        i += 1
+        if i < n && (t[i] == '-' || t[i] == '+') {
+            push(buf, t[i])
+            i += 1
+        }
+        var exp_digits = 0
+        while i < n && is_digit(t[i]) {
+            push(buf, t[i])
+            exp_digits += 1
+            i += 1
+        }
+        if exp_digits == 0 {
+            return r
+        }
+    }
+    if i != n {
+        return r
+    }
+    r.kind = nk_float()
+    match std::parse_f64(&buf) {
+        Some(x) => { r.fval = x }
+        None => {
+            // Only an exponent too large to be finite fails here.
+            r.fval = 1.0 / 0.0
+            if neg {
+                r.fval = -1.0 / 0.0
+            }
+        }
+    }
+    return r
+}
+
+// JSON schema: `-?(0|[1-9][0-9]*)` for an integer; with a fraction or an exponent, a float.
+fn json_number(t: &[u8]) -> Resolved {
+    var r = res(0)
+    let n = len(t)
+    var i = 0
+    if i < n && t[i] == '-' {
+        i = 1
+    }
+    if i >= n || !is_digit(t[i]) {
+        return r
+    }
+    if t[i] == '0' && i + 1 < n && is_digit(t[i + 1]) {
+        return r
+    }
+    while i < n && is_digit(t[i]) {
+        i += 1
+    }
+    var is_float = false
+    if i < n && t[i] == '.' {
+        is_float = true
+        i += 1
+        if i >= n || !is_digit(t[i]) {
+            return r
+        }
+        while i < n && is_digit(t[i]) {
+            i += 1
+        }
+    }
+    if i < n && (t[i] == 'e' || t[i] == 'E') {
+        is_float = true
+        i += 1
+        if i < n && (t[i] == '-' || t[i] == '+') {
+            i += 1
+        }
+        if i >= n || !is_digit(t[i]) {
+            return r
+        }
+        while i < n && is_digit(t[i]) {
+            i += 1
+        }
+    }
+    if i != n {
+        return r
+    }
+    if is_float {
+        return core_float(t)
+    }
+    return core_int(t)
+}
+
+// Resolves an untagged plain scalar.
+fn resolve_plain(t: &[u8], schema: i32) -> Resolved {
+    if schema == 2 {
+        return res(nk_str())
+    }
+    if schema == 1 {
+        if std::bytes_eq_str(t, "null") {
+            return res(nk_null())
+        }
+        if std::bytes_eq_str(t, "true") || std::bytes_eq_str(t, "false") {
+            var r = res(nk_bool())
+            if std::bytes_eq_str(t, "true") {
+                r.ival = 1
+            }
+            return r
+        }
+        let num = json_number(t)
+        if num.kind != 0 {
+            return num
+        }
+        return res(nk_str())
+    }
+    if is_core_null(t) {
+        return res(nk_null())
+    }
+    let b = core_bool(t)
+    if b >= 0 {
+        var r = res(nk_bool())
+        r.ival = b as i64
+        return r
+    }
+    if len(t) > 0 {
+        let c = t[0]
+        if is_digit(c) || c == '-' || c == '+' || c == '.' {
+            let i = core_int(t)
+            if i.kind != 0 {
+                return i
+            }
+            let f = core_float(t)
+            if f.kind != 0 {
+                return f
+            }
+        }
+    }
+    return res(nk_str())
+}
+
+fn b64_val(c: u8) -> i32 {
+    if c >= 'A' && c <= 'Z' {
+        return (c - 'A') as i32
+    }
+    if c >= 'a' && c <= 'z' {
+        return (c - 'a') as i32 + 26
+    }
+    if is_digit(c) {
+        return (c - '0') as i32 + 52
+    }
+    if c == '+' {
+        return 62
+    }
+    if c == '/' {
+        return 63
+    }
+    return -1
+}
+
+// Decodes base64 text, ignoring white space. False if it is not base64.
+fn b64_decode(t: &[u8], out: &mut bytes) -> bool {
+    var acc: i32 = 0
+    var bits = 0
+    var count = 0
+    var pad = 0
+    for c in t {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            continue
+        }
+        if c == '=' {
+            pad += 1
+            count += 1
+            continue
+        }
+        if pad > 0 {
+            return false
+        }
+        let v = b64_val(c)
+        if v < 0 {
+            return false
+        }
+        count += 1
+        acc = ((acc << 6) | v) & 16777215
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            push(out, ((acc >> bits) & 255) as u8)
+        }
+    }
+    return count % 4 == 0 && pad <= 2
+}
+
+// The core tags, by suffix after "tag:yaml.org,2002:"; 0 for any other tag.
+fn tg_str() -> i32 { return 1 }
+fn tg_null() -> i32 { return 2 }
+fn tg_bool() -> i32 { return 3 }
+fn tg_int() -> i32 { return 4 }
+fn tg_float() -> i32 { return 5 }
+fn tg_seq() -> i32 { return 6 }
+fn tg_map() -> i32 { return 7 }
+fn tg_binary() -> i32 { return 8 }
+fn tg_bang() -> i32 { return 9 }
+fn tg_merge() -> i32 { return 10 }
+
+fn core_tag(t: &[u8]) -> i32 {
+    if std::bytes_eq_str(t, "!") {
+        return tg_bang()
+    }
+    if !std::bytes_starts_with_str(t, "tag:yaml.org,2002:") {
+        return 0
+    }
+    let s = t[18:len(t)]
+    if std::bytes_eq_str(s, "str") { return tg_str() }
+    if std::bytes_eq_str(s, "null") { return tg_null() }
+    if std::bytes_eq_str(s, "bool") { return tg_bool() }
+    if std::bytes_eq_str(s, "int") { return tg_int() }
+    if std::bytes_eq_str(s, "float") { return tg_float() }
+    if std::bytes_eq_str(s, "seq") { return tg_seq() }
+    if std::bytes_eq_str(s, "map") { return tg_map() }
+    if std::bytes_eq_str(s, "binary") { return tg_binary() }
+    if std::bytes_eq_str(s, "merge") { return tg_merge() }
+    return 0
+}
+
+// Resolves a scalar with the explicit tag `tg` (a `core_tag` code; 0 for a
+// custom tag). Kind 0 means the text does not match the tag.
+fn resolve_tagged(t: &[u8], tg: i32) -> Resolved {
+    if tg == tg_null() {
+        if is_core_null(t) {
+            return res(nk_null())
+        }
+        return res(0)
+    }
+    if tg == tg_bool() {
+        let b = core_bool(t)
+        if b < 0 {
+            return res(0)
+        }
+        var r = res(nk_bool())
+        r.ival = b as i64
+        return r
+    }
+    if tg == tg_int() {
+        return core_int(t)
+    }
+    if tg == tg_float() {
+        var f = core_float(t)
+        if f.kind == 0 {
+            let i = core_int(t)
+            if i.kind != 0 {
+                f = res(nk_float())
+                f.fval = i.fval
+                if !i.big {
+                    f.fval = i.ival as f64
+                }
+            }
+        }
+        return f
+    }
+    if tg == tg_seq() || tg == tg_map() {
+        return res(0)
+    }
+    if tg == tg_binary() {
+        var scratch: bytes = seq_new()
+        if !b64_decode(t, &mut scratch) {
+            return res(0)
+        }
+    }
+    return res(nk_str())
+}
+
+// ---------------------------------------------------------------------------
+// Composer: events to nodes
+// ---------------------------------------------------------------------------
+
+fn schema_code(s: Schema) -> i32 {
+    match s {
+        Core => { return 0 }
+        Json => { return 1 }
+        Failsafe => { return 2 }
+    }
+}
+
+struct Composer {
+    schema: i32,
+    merge: bool,
+    reject_dups: bool,
+    max_depth: i32,
+    max_nodes: i32,
+}
+
+fn new_node_at(doc: &mut Document, kind: u8, style: u8, e: Ev) -> i32 {
+    var n = blank_node(kind, style)
+    n.line = e.line
+    n.col = e.col
+    n.text = len(doc.text)
+    push(doc.nodes, n)
+    return len(doc.nodes) - 1
+}
+
+// Copies the event's tag and anchor into the node. Returns the core tag code
+// (0 for none or a custom tag), or -1 when there is no tag.
+fn set_props(doc: &mut Document, id: i32, p: &P, e: Ev) -> i32 {
+    var tg = -1
+    if e.ta >= 0 {
+        let at = len(doc.text)
+        std::append_byte_slice(&mut doc.text, p.pool[e.ta:e.tb])
+        let tl = len(doc.text) - at
+        tg = core_tag(p.pool[e.ta:e.tb])
+        doc.nodes[id].tag = at
+        doc.nodes[id].tag_len = tl
+        var f = fl_tag()
+        if tg != 0 && tg != tg_binary() && tg != tg_merge() {
+            f = f | fl_core_tag()
+        }
+        doc.nodes[id].flags = doc.nodes[id].flags | f
+    }
+    if e.aa >= 0 {
+        let at = len(doc.text)
+        std::append_byte_slice(&mut doc.text, p.pool[e.aa:e.ab])
+        doc.nodes[id].anchor = at
+        doc.nodes[id].anchor_len = len(doc.text) - at
+    }
+    return tg
+}
+
+// Appends `id` to the open collection on top of the stack, or makes it a document root.
+fn attach(doc: &mut Document, stack: &[i32], id: i32) {
+    let n = len(stack)
+    if n == 0 {
+        push(doc.roots, id)
+    } else {
+        let parent = stack[n - 1]
+        let r = &mut doc.nodes[parent]
+        push(r.kids, id)
+    }
+}
+
+// The canonical form of a scalar key, for duplicate detection and merging:
+// a kind byte, then the value. False for a collection (never a duplicate).
+fn key_canon(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    let k = nkind(doc, id)
+    if k == 0 || k == nk_seq() || k == nk_map() {
+        return false
+    }
+    push(out, k)
+    let n = &doc.nodes[id]
+    if k == nk_bool() || (k == nk_int() && (n.flags & fl_big()) == 0) {
+        std::append_i64_decimal(out, n.ival)
+    } else {
+        if k == nk_float() {
+            let x = n.fval
+            if x != x {
+                std::append_str(out, "nan")
+            } else {
+                if x == 0.0 {
+                    push(out, '0')
+                } else {
+                    std::append_f64(out, x)
+                }
+            }
+        } else {
+            if k != nk_null() {
+                std::append_byte_slice(out, doc.text[n.text:n.text + n.tlen])
+            }
+        }
+    }
+    // A custom tag is part of the key's identity.
+    if (n.flags & fl_tag()) != 0 && (n.flags & fl_core_tag()) == 0 {
+        push(out, 0)
+        std::append_byte_slice(out, doc.text[n.tag:n.tag + n.tag_len])
+    }
+    return true
+}
+
+// A set of canonical keys: a linear list while small, a hash map beyond.
+struct KeySet {
+    small: [bytes],
+    big: std::ByteMap,
+    use_map: bool,
+}
+
+fn keyset_new() -> KeySet {
+    return KeySet { small: seq_new(), big: std::byte_map_new(), use_map: false }
+}
+
+// Adds `key`; false if it was already present.
+fn keyset_add(s: &mut KeySet, key: &[u8]) -> bool {
+    if s.use_map {
+        if std::byte_map_contains(&s.big, key) {
+            return false
+        }
+        let i = std::byte_map_put(&mut s.big, key, 1)
+        return true
+    }
+    for i in 0..len(s.small) {
+        let k = &s.small[i]
+        if std::bytes_eq(k, key) {
+            return false
+        }
+    }
+    push(s.small, std::clone_bytes(key))
+    if len(s.small) > 16 {
+        s.use_map = true
+        for i in 0..len(s.small) {
+            let k = &s.small[i]
+            let j = std::byte_map_put(&mut s.big, k, 1)
+        }
+    }
+    return true
+}
+
+fn keyset_has(s: &KeySet, key: &[u8]) -> bool {
+    if s.use_map {
+        return std::byte_map_contains(&s.big, key)
+    }
+    for i in 0..len(s.small) {
+        let k = &s.small[i]
+        if std::bytes_eq(k, key) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_merge_key(doc: &Document, id: i32) -> bool {
+    let n = &doc.nodes[id]
+    if n.kind != nk_str() && n.kind != nk_null() {
+        return false
+    }
+    if (n.flags & fl_tag()) != 0 {
+        return core_tag(doc.text[n.tag:n.tag + n.tag_len]) == tg_merge()
+    }
+    return n.style == st_plain() && std::bytes_eq_str(doc.text[n.text:n.text + n.tlen], "<<")
+}
+
+// Checks a finished mapping for duplicate keys and applies merge keys.
+// Returns 0, or an error code with the offending key in `bad`.
+fn finish_map(doc: &mut Document, c: &Composer, id: i32, bad: &mut i32) -> i32 {
+    var kids: [i32] = seq_new()
+    {
+        let r = &mut doc.nodes[id]
+        let n = len(r.kids)
+        for i in 0..n {
+            push(kids, r.kids[i])
+        }
+    }
+    let n = len(kids)
+    var has_merge = false
+    if c.merge {
+        var i = 0
+        while i < n {
+            if is_merge_key(doc, kids[i]) {
+                has_merge = true
+            }
+            i += 2
+        }
+    }
+    if !c.reject_dups && !has_merge {
+        return 0
+    }
+    var seen = keyset_new()
+    var out: [i32] = seq_new()
+    var merges: [i32] = seq_new()
+    var i = 0
+    while i + 1 < n {
+        let k = kids[i]
+        if has_merge && is_merge_key(doc, k) {
+            push(merges, kids[i + 1])
+            i += 2
+            continue
+        }
+        var canon: bytes = seq_new()
+        if key_canon(doc, k, &mut canon) {
+            if !keyset_add(&mut seen, &canon) && c.reject_dups {
+                *bad = k
+                return 62
+            }
+        }
+        push(out, k)
+        push(out, kids[i + 1])
+        i += 2
+    }
+    if !has_merge {
+        return 0
+    }
+    // Each merge value: a mapping, or a sequence of mappings (earlier ones win).
+    var sources: [i32] = seq_new()
+    for mi in 0..len(merges) {
+        let v = merges[mi]
+        let vk = nkind(doc, v)
+        if vk == nk_map() {
+            push(sources, v)
+        } else {
+            if vk == nk_seq() {
+                let r = &doc.nodes[v]
+                for j in 0..len(r.kids) {
+                    let item = r.kids[j]
+                    if nkind(doc, item) != nk_map() {
+                        *bad = v
+                        return 64
+                    }
+                    push(sources, item)
+                }
+            } else {
+                *bad = v
+                return 64
+            }
+        }
+    }
+    for si in 0..len(sources) {
+        let src = sources[si]
+        var pairs: [i32] = seq_new()
+        {
+            let r = &doc.nodes[src]
+            for j in 0..len(r.kids) {
+                push(pairs, r.kids[j])
+            }
+        }
+        var j = 0
+        while j + 1 < len(pairs) {
+            let k = pairs[j]
+            var canon: bytes = seq_new()
+            if key_canon(doc, k, &mut canon) {
+                if keyset_add(&mut seen, &canon) {
+                    push(out, k)
+                    push(out, pairs[j + 1])
+                }
+            } else {
+                push(out, k)
+                push(out, pairs[j + 1])
+            }
+            j += 2
+        }
+    }
+    {
+        let w = &mut doc.nodes[id]
+        w.kids = out
+    }
+    return 0
+}
+
+fn compose_fail(p: &mut P, doc: &Document, code: i32, id: i32, ctx: i32) {
+    if p.err == 0 {
+        var line = 0
+        var col = 0
+        if valid_id(doc, id) {
+            line = doc.nodes[id].line
+            col = doc.nodes[id].col
+        }
+        // The offset is recomputed from the line and column.
+        var pos = 0
+        var l = 0
+        var i = 0
+        while i < p.n && l < line {
+            let ch = p.src[i]
+            if ch == '\n' || (ch == '\r' && (i + 1 >= p.n || p.src[i + 1] != '\n')) {
+                l += 1
+            }
+            i += 1
+        }
+        pos = i + col
+        fail_at(p, code, pos, line, col)
+        p.ctx = ctx
+        p.cline = line
+        p.ccol = col
+        if ctx == 0 {
+            p.ctx = 0
+        }
+    }
+}
+
+fn compose(p: &mut P, c: &Composer, doc: &mut Document) -> bool {
+    var stack: [i32] = seq_new()
+    var anchors: std::Map<i32> = std::map_new()
+    while true {
+        let e = next_event(p)
+        let k = e.kind
+        if k == ev_none() || k == ev_stream_end() {
+            break
+        }
+        if k == ev_stream_start() || k == ev_doc_end() {
+            continue
+        }
+        if k == ev_doc_start() {
+            anchors = std::map_new()
+            continue
+        }
+        if k == ev_seq_end() || k == ev_map_end() {
+            match pop(stack) {
+                Some(id) => {
+                    doc.nodes[id].flags = doc.nodes[id].flags & (255 - fl_open())
+                    if k == ev_map_end() {
+                        var bad = -1
+                        let code = finish_map(doc, c, id, &mut bad)
+                        if code != 0 {
+                            compose_fail(p, doc, code, bad, 0)
+                            // The context is the mapping.
+                            p.ctx = 18
+                            p.cline = doc.nodes[id].line
+                            p.ccol = doc.nodes[id].col
+                            return false
+                        }
+                    }
+                }
+                None => { }
+            }
+            continue
+        }
+        if k == ev_alias() {
+            var target = -1
+            {
+                let at = std::map_index(&anchors, p.pool[e.aa:e.ab])
+                if at >= 0 {
+                    target = anchors.values[at]
+                }
+            }
+            if target < 0 {
+                fail_at(p, 60, e.pos, e.line, e.col)
+                return false
+            }
+            if (doc.nodes[target].flags & fl_open()) != 0 {
+                fail_at(p, 61, e.pos, e.line, e.col)
+                return false
+            }
+            attach(doc, &stack, target)
+            continue
+        }
+        if len(doc.nodes) >= c.max_nodes {
+            fail_at(p, 65, e.pos, e.line, e.col)
+            return false
+        }
+        if k == ev_scalar() {
+            let id = new_node_at(doc, nk_str(), e.style, e)
+            std::append_byte_slice(&mut doc.text, p.pool[e.va:e.vb])
+            doc.nodes[id].tlen = e.vb - e.va
+            let tg = set_props(doc, id, p, e)
+            var r = res(nk_str())
+            if tg < 0 {
+                if e.style == st_plain() {
+                    r = resolve_plain(p.pool[e.va:e.vb], c.schema)
+                }
+            } else {
+                if tg != tg_bang() && tg != tg_str() {
+                    r = resolve_tagged(p.pool[e.va:e.vb], tg)
+                    if r.kind == 0 {
+                        fail_at(p, 63, e.pos, e.line, e.col)
+                        return false
+                    }
+                }
+            }
+            doc.nodes[id].kind = r.kind
+            doc.nodes[id].ival = r.ival
+            doc.nodes[id].fval = r.fval
+            if r.big {
+                doc.nodes[id].flags = doc.nodes[id].flags | fl_big()
+            }
+            if e.aa >= 0 {
+                let ap = std::map_put(&mut anchors, p.pool[e.aa:e.ab], id)
+            }
+            attach(doc, &stack, id)
+            continue
+        }
+        // A collection start.
+        if len(stack) >= c.max_depth {
+            fail_at(p, 49, e.pos, e.line, e.col)
+            return false
+        }
+        var kind = nk_seq()
+        if k == ev_map_start() {
+            kind = nk_map()
+        }
+        let id = new_node_at(doc, kind, e.style, e)
+        let tg = set_props(doc, id, p, e)
+        if tg > 0 && tg != tg_bang() {
+            if (kind == nk_seq() && tg != tg_seq()) || (kind == nk_map() && tg != tg_map()) {
+                fail_at(p, 63, e.pos, e.line, e.col)
+                return false
+            }
+        }
+        doc.nodes[id].flags = doc.nodes[id].flags | fl_open()
+        if e.aa >= 0 {
+            let ap = std::map_put(&mut anchors, p.pool[e.aa:e.ab], id)
+        }
+        attach(doc, &stack, id)
+        push(stack, id)
+    }
+    return p.err == 0
+}
+
+/// Parses a YAML stream with `parse_options()`: the YAML 1.2 core schema, merge keys off, duplicate keys rejected. Every document of the stream is in the result; the first document's root is id 0. An empty stream has no documents.
+pub fn parse(input: &[u8]) -> Result<Document, ParseError> {
+    let o = parse_options()
+    return parse_with(input, &o)
+}
+
+/// Parses a YAML stream with the given schema, merge-key, duplicate-key and limit options.
+pub fn parse_with(input: &[u8], options: &ParseOptions) -> Result<Document, ParseError> {
+    var p = new_parser(input, options.max_depth)
+    let pre = precheck(input, options.max_input_len)
+    if pre.err != 0 {
+        p.err = pre.err
+        p.epos = pre.epos
+        p.eline = pre.eline
+        p.ecol = pre.ecol
+        return Result::Err(make_error(&p))
+    }
+    var md = options.max_depth
+    if md > hard_max_depth() {
+        md = hard_max_depth()
+    }
+    if md < 1 {
+        md = 1
+    }
+    var reject = false
+    match options.duplicate_keys {
+        Reject => { reject = true }
+        KeepAll => { reject = false }
+    }
+    let c = Composer {
+        schema: schema_code(options.schema),
+        merge: options.merge_keys,
+        reject_dups: reject,
+        max_depth: md,
+        max_nodes: options.max_nodes,
+    }
+    var doc = Document { nodes: seq_new(), text: seq_new(), roots: seq_new() }
+    if !compose(&mut p, &c, &mut doc) {
+        return Result::Err(make_error(&p))
+    }
+    return Result::Ok(doc)
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// The number of documents in the stream.
+pub fn document_count(doc: &Document) -> i32 {
+    return len(doc.roots)
+}
+
+/// The root node of document `i` (counted from 0), or -1 if there is no such document.
+pub fn document_root(doc: &Document, i: i32) -> i32 {
+    if i >= 0 && i < len(doc.roots) {
+        return doc.roots[i]
+    }
+    return -1
+}
+
+/// The number of nodes in the arena. A node shared through aliases counts once.
+pub fn node_count(doc: &Document) -> i32 {
+    return len(doc.nodes)
+}
+
+/// The type of node `id`; `Missing` if `id` names no node.
+pub fn kind(doc: &Document, id: i32) -> Kind {
+    let k = nkind(doc, id)
+    if k == nk_null() { return Kind::Null }
+    if k == nk_bool() { return Kind::Bool }
+    if k == nk_int() { return Kind::Integer }
+    if k == nk_float() { return Kind::Float }
+    if k == nk_str() { return Kind::String }
+    if k == nk_seq() { return Kind::Array }
+    if k == nk_map() { return Kind::Map }
+    return Kind::Missing
+}
+
+fn style_of(s: u8) -> Style {
+    if s == st_plain() { return Style::Plain }
+    if s == st_single() { return Style::SingleQuoted }
+    if s == st_double() { return Style::DoubleQuoted }
+    if s == st_literal() { return Style::Literal }
+    if s == st_folded() { return Style::Folded }
+    if s == st_block() { return Style::Block }
+    if s == st_flow() { return Style::Flow }
+    return Style::Any
+}
+
+fn style_code(s: Style) -> u8 {
+    match s {
+        Any => { return st_any() }
+        Plain => { return st_plain() }
+        SingleQuoted => { return st_single() }
+        DoubleQuoted => { return st_double() }
+        Literal => { return st_literal() }
+        Folded => { return st_folded() }
+        Block => { return st_block() }
+        Flow => { return st_flow() }
+    }
+}
+
+/// How node `id` was written in the source (`Plain`, `DoubleQuoted`, `Literal`, `Block`, `Flow`, ...). `Any` for a built node or a missing id.
+pub fn style(doc: &Document, id: i32) -> Style {
+    if !valid_id(doc, id) {
+        return Style::Any
+    }
+    return style_of(doc.nodes[id].style)
+}
+
+/// The 1-based line where node `id` starts in the source; 0 for a built node or a missing id.
+pub fn node_line(doc: &Document, id: i32) -> i32 {
+    if !valid_id(doc, id) || doc.nodes[id].line < 0 {
+        return 0
+    }
+    return doc.nodes[id].line + 1
+}
+
+/// The 1-based column, in bytes, where node `id` starts in the source (its anchor or tag, if any); 0 for a built node or a missing id.
+pub fn node_column(doc: &Document, id: i32) -> i32 {
+    if node_line(doc, id) == 0 {
+        return 0
+    }
+    return doc.nodes[id].col + 1
+}
+
+/// Whether node `id` is a null (`null`, `~`, an empty value, or `!!null`).
+pub fn is_null(doc: &Document, id: i32) -> bool {
+    return nkind(doc, id) == nk_null()
+}
+
+/// The value of a `Bool` node; `None` for any other node. `yes`, `no`, `on` and `off` are strings, not booleans.
+pub fn as_bool(doc: &Document, id: i32) -> Option<bool> {
+    if nkind(doc, id) != nk_bool() {
+        return Option::None
+    }
+    return Option::Some(doc.nodes[id].ival != 0)
+}
+
+/// The value of an `Integer` node; `None` for any other node and for an integer outside the `i64` range (read its text with `scalar_text`).
+pub fn as_i64(doc: &Document, id: i32) -> Option<i64> {
+    if nkind(doc, id) != nk_int() || (doc.nodes[id].flags & fl_big()) != 0 {
+        return Option::None
+    }
+    return Option::Some(doc.nodes[id].ival)
+}
+
+/// The value of a `Float` node, or of an `Integer` node converted (rounded for large values); `None` for any other node.
+pub fn as_f64(doc: &Document, id: i32) -> Option<f64> {
+    let k = nkind(doc, id)
+    if k == nk_float() {
+        return Option::Some(doc.nodes[id].fval)
+    }
+    if k == nk_int() {
+        if (doc.nodes[id].flags & fl_big()) != 0 {
+            return Option::Some(doc.nodes[id].fval)
+        }
+        return Option::Some(doc.nodes[id].ival as f64)
+    }
+    return Option::None
+}
+
+/// The length in bytes of a `String` node's value; -1 for any other node.
+pub fn string_len(doc: &Document, id: i32) -> i32 {
+    if nkind(doc, id) != nk_str() {
+        return -1
+    }
+    return doc.nodes[id].tlen
+}
+
+/// Appends the value of a `String` node to `out`. Returns false, appending nothing, for any other node.
+pub fn string_copy(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if nkind(doc, id) != nk_str() {
+        return false
+    }
+    let t = text_of(doc, id)
+    std::append_byte_slice(out, doc.text[t.pos:t.line])
+    return true
+}
+
+/// Whether node `id` is a `String` whose value is `text`.
+pub fn string_eq(doc: &Document, id: i32, text: &str) -> bool {
+    if nkind(doc, id) != nk_str() {
+        return false
+    }
+    let t = text_of(doc, id)
+    return std::bytes_eq_str(doc.text[t.pos:t.line], text)
+}
+
+/// Appends the text of any scalar node to `out`: a string's value, or a number, boolean or null as written (`0x1F`, `True`, `~`, or empty). For a node built with `set_i64` and the like, the canonical text. Returns false for a collection or a missing id.
+pub fn scalar_text(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    let k = nkind(doc, id)
+    if k == 0 || k == nk_seq() || k == nk_map() {
+        return false
+    }
+    let t = text_of(doc, id)
+    std::append_byte_slice(out, doc.text[t.pos:t.line])
+    return true
+}
+
+/// Decodes the base64 value of a `String` node (as tagged `!!binary`; white space is ignored) and appends the bytes to `out`. Returns false if the node is not a string or not base64; `out` may then hold part of the result.
+pub fn binary_decode(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if nkind(doc, id) != nk_str() {
+        return false
+    }
+    let t = text_of(doc, id)
+    return b64_decode(doc.text[t.pos:t.line], out)
+}
+
+/// Appends the explicit tag of node `id` in its full form (`tag:yaml.org,2002:str` for `!!str`, `!local` for `!local`, `!` for the non-specific tag). Returns false, appending nothing, when the node has no explicit tag.
+pub fn tag_copy(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if !valid_id(doc, id) || (doc.nodes[id].flags & fl_tag()) == 0 {
+        return false
+    }
+    let n = &doc.nodes[id]
+    std::append_byte_slice(out, doc.text[n.tag:n.tag + n.tag_len])
+    return true
+}
+
+/// Whether node `id` has the explicit tag `tag`, given in full form (`tag:yaml.org,2002:binary`) or as `!!` shorthand for the YAML tags (`!!binary`).
+pub fn has_tag(doc: &Document, id: i32, tag: &str) -> bool {
+    var t: bytes = seq_new()
+    if !tag_copy(doc, id, &mut t) {
+        return false
+    }
+    let want = std::bytes_from_str(tag)
+    if std::bytes_starts_with_str(&want, "!!") {
+        var full: bytes = seq_new()
+        std::append_str(&mut full, "tag:yaml.org,2002:")
+        std::append_byte_slice(&mut full, want[2:len(want)])
+        return std::bytes_eq(&full, &t)
+    }
+    return std::bytes_eq(&want, &t)
+}
+
+/// Appends the anchor name node `id` was defined with (without the `&`). Returns false when it had none.
+pub fn anchor_copy(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if !valid_id(doc, id) || doc.nodes[id].anchor_len == 0 {
+        return false
+    }
+    let n = &doc.nodes[id]
+    std::append_byte_slice(out, doc.text[n.anchor:n.anchor + n.anchor_len])
+    return true
+}
+
+/// The number of items of an `Array` node; -1 for any other node.
+pub fn array_len(doc: &Document, id: i32) -> i32 {
+    if nkind(doc, id) != nk_seq() {
+        return -1
+    }
+    let r = &doc.nodes[id]
+    return len(r.kids)
+}
+
+/// The id of item `i` (from 0) of an `Array` node; -1 if out of range or not an array.
+pub fn array_at(doc: &Document, id: i32, i: i32) -> i32 {
+    if nkind(doc, id) != nk_seq() {
+        return -1
+    }
+    let r = &doc.nodes[id]
+    if i < 0 || i >= len(r.kids) {
+        return -1
+    }
+    return r.kids[i]
+}
+
+/// The number of key/value pairs of a `Map` node; -1 for any other node.
+pub fn map_len(doc: &Document, id: i32) -> i32 {
+    if nkind(doc, id) != nk_map() {
+        return -1
+    }
+    let r = &doc.nodes[id]
+    return len(r.kids) / 2
+}
+
+/// The id of the key of pair `i` (from 0) of a `Map` node, in document order; -1 if out of range or not a map. A key is a node: usually a string, but it may be any scalar or a collection.
+pub fn map_key_at(doc: &Document, id: i32, i: i32) -> i32 {
+    if nkind(doc, id) != nk_map() {
+        return -1
+    }
+    let r = &doc.nodes[id]
+    if i < 0 || 2 * i + 1 >= len(r.kids) {
+        return -1
+    }
+    return r.kids[2 * i]
+}
+
+/// The id of the value of pair `i` (from 0) of a `Map` node; -1 if out of range or not a map.
+pub fn map_value_at(doc: &Document, id: i32, i: i32) -> i32 {
+    if nkind(doc, id) != nk_map() {
+        return -1
+    }
+    let r = &doc.nodes[id]
+    if i < 0 || 2 * i + 1 >= len(r.kids) {
+        return -1
+    }
+    return r.kids[2 * i + 1]
+}
+
+// The index of the first pair whose key is a scalar with text `key`, or -1.
+fn find_pair(doc: &Document, map: i32, key: &[u8]) -> i32 {
+    if nkind(doc, map) != nk_map() {
+        return -1
+    }
+    let r = &doc.nodes[map]
+    var i = 0
+    while i + 1 < len(r.kids) {
+        let k = r.kids[i]
+        let kk = doc.nodes[k].kind
+        if kk != nk_seq() && kk != nk_map() {
+            let a = doc.nodes[k].text
+            let b = a + doc.nodes[k].tlen
+            if std::bytes_eq(doc.text[a:b], key) {
+                return i / 2
+            }
+        }
+        i += 2
+    }
+    return -1
+}
+
+/// The value of the first pair of mapping `map` whose key is a scalar written as `key`, or -1. Any scalar key matches by its text: `get(doc, m, "1")` finds the key `1` as well as `"1"`, and `get(doc, m, "")` finds an empty or `null` key written as nothing. A collection key is found only through `find_key` or `map_key_at`. The search is linear in the size of the mapping.
+pub fn get(doc: &Document, map: i32, key: &str) -> i32 {
+    let k = std::bytes_from_str(key)
+    return get_bytes(doc, map, &k)
+}
+
+/// `get` with the key given as bytes.
+pub fn get_bytes(doc: &Document, map: i32, key: &[u8]) -> i32 {
+    let i = find_pair(doc, map, key)
+    if i < 0 {
+        return -1
+    }
+    return map_value_at(doc, map, i)
+}
+
+/// The value of the first pair of mapping `map` whose key is `equal` to node `key` of `key_doc`, compared as values (so a key written `0x10` matches one written `16`); -1 if none. This finds collection keys such as `? [a, b]`.
+pub fn find_key(doc: &Document, map: i32, key_doc: &Document, key: i32) -> i32 {
+    let n = map_len(doc, map)
+    for i in 0..n {
+        if equal(doc, map_key_at(doc, map, i), key_doc, key) {
+            return map_value_at(doc, map, i)
+        }
+    }
+    return -1
+}
+
+/// Follows a dotted path from the root of the first document: `get_path(doc, "spec.containers.0.image")`. Each segment is a key of a mapping (matched as `get` does) or, in an array, a decimal index from 0. An empty path names the root. Returns -1 if any step fails.
+pub fn get_path(doc: &Document, path: &str) -> i32 {
+    return get_path_from(doc, document_root(doc, 0), path)
+}
+
+/// `get_path` starting at node `from` instead of the root.
+pub fn get_path_from(doc: &Document, from: i32, path: &str) -> i32 {
+    let b = std::bytes_from_str(path)
+    var cur = from
+    if !valid_id(doc, cur) {
+        return -1
+    }
+    let n = len(b)
+    if n == 0 {
+        return cur
+    }
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || b[i] == '.' {
+            let seg = b[start:i]
+            let k = nkind(doc, cur)
+            if k == nk_map() {
+                let at = find_pair(doc, cur, seg)
+                if at < 0 {
+                    return -1
+                }
+                cur = map_value_at(doc, cur, at)
+            } else {
+                if k == nk_seq() {
+                    var idx = -1
+                    if len(seg) > 0 && len(seg) < 10 {
+                        match std::parse_nonnegative_i64(seg) {
+                            Some(v) => { idx = v as i32 }
+                            None => { }
+                        }
+                    }
+                    cur = array_at(doc, cur, idx)
+                    if cur < 0 {
+                        return -1
+                    }
+                } else {
+                    return -1
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    return cur
+}
+
+/// The integer at `path` below `from` (see `get_path_from`), or `default` when the path leads nowhere or to something else.
+pub fn i64_or(doc: &Document, from: i32, path: &str, default: i64) -> i64 {
+    match as_i64(doc, get_path_from(doc, from, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// The number at `path` below `from` (an integer is converted), or `default`.
+pub fn f64_or(doc: &Document, from: i32, path: &str, default: f64) -> f64 {
+    match as_f64(doc, get_path_from(doc, from, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// The boolean at `path` below `from`, or `default`.
+pub fn bool_or(doc: &Document, from: i32, path: &str, default: bool) -> bool {
+    match as_bool(doc, get_path_from(doc, from, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// Appends the string at `path` below `from` to `out` and returns true; otherwise appends `default` and returns false.
+pub fn string_or(doc: &Document, from: i32, path: &str, default: &str, out: &mut bytes) -> bool {
+    let id = get_path_from(doc, from, path)
+    if string_copy(doc, id, out) {
+        return true
+    }
+    std::append_str(out, default)
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Comparing and measuring
+// ---------------------------------------------------------------------------
+
+// The explicit tag of a node unless it is implied by its kind (a core tag or `!`).
+fn custom_tag_eq(a: &Document, ia: i32, b: &Document, ib: i32) -> bool {
+    let na = &a.nodes[ia]
+    let nb = &b.nodes[ib]
+    let ca = (na.flags & fl_tag()) != 0 && (na.flags & fl_core_tag()) == 0
+    let cb = (nb.flags & fl_tag()) != 0 && (nb.flags & fl_core_tag()) == 0
+    if ca != cb {
+        return false
+    }
+    if !ca {
+        return true
+    }
+    return std::bytes_eq(a.text[na.tag:na.tag + na.tag_len], b.text[nb.tag:nb.tag + nb.tag_len])
+}
+
+fn scalar_eq(a: &Document, ia: i32, b: &Document, ib: i32) -> bool {
+    let k = a.nodes[ia].kind
+    if k == nk_null() {
+        return true
+    }
+    if k == nk_bool() {
+        return a.nodes[ia].ival == b.nodes[ib].ival
+    }
+    if k == nk_float() {
+        let x = a.nodes[ia].fval
+        let y = b.nodes[ib].fval
+        return x == y || (x != x && y != y)
+    }
+    if k == nk_int() {
+        let ba = (a.nodes[ia].flags & fl_big()) != 0
+        let bb = (b.nodes[ib].flags & fl_big()) != 0
+        if ba != bb {
+            return false
+        }
+        if !ba {
+            return a.nodes[ia].ival == b.nodes[ib].ival
+        }
+    }
+    let ta = text_of(a, ia)
+    let tb = text_of(b, ib)
+    return std::bytes_eq(a.text[ta.pos:ta.line], b.text[tb.pos:tb.line])
+}
+
+// 1 equal, 0 different, -1 the depth or the budget ran out.
+fn eq_rec(a: &Document, ia: i32, b: &Document, ib: i32, depth: i32, budget: &mut i64) -> i32 {
+    if depth > hard_max_depth() {
+        return -1
+    }
+    *budget = *budget - 1
+    if *budget < 0 {
+        return -1
+    }
+    let k = nkind(a, ia)
+    if k == 0 || k != nkind(b, ib) {
+        return 0
+    }
+    if !custom_tag_eq(a, ia, b, ib) {
+        return 0
+    }
+    if k != nk_seq() && k != nk_map() {
+        if scalar_eq(a, ia, b, ib) {
+            return 1
+        }
+        return 0
+    }
+    let ra = &a.nodes[ia]
+    let rb = &b.nodes[ib]
+    let n = len(ra.kids)
+    if n != len(rb.kids) {
+        return 0
+    }
+    if k == nk_seq() {
+        for i in 0..n {
+            let r = eq_rec(a, ra.kids[i], b, rb.kids[i], depth + 1, budget)
+            if r != 1 {
+                return r
+            }
+        }
+        return 1
+    }
+    // Mappings are unordered: pairs in the same order compare directly;
+    // after the first difference, each pair is searched for.
+    var i = 0
+    while i < n {
+        let r = eq_rec(a, ra.kids[i], b, rb.kids[i], depth + 1, budget)
+        if r < 0 {
+            return r
+        }
+        if r == 0 {
+            break
+        }
+        let r2 = eq_rec(a, ra.kids[i + 1], b, rb.kids[i + 1], depth + 1, budget)
+        if r2 != 1 {
+            return r2
+        }
+        i += 2
+    }
+    if i >= n {
+        return 1
+    }
+    var used: [bool] = seq_new()
+    for j in 0..n / 2 {
+        push(used, false)
+    }
+    var x = i
+    while x < n {
+        var found = false
+        var y = i
+        while y < n && !found {
+            if !used[y / 2] {
+                let r = eq_rec(a, ra.kids[x], b, rb.kids[y], depth + 1, budget)
+                if r < 0 {
+                    return r
+                }
+                if r == 1 {
+                    let r2 = eq_rec(a, ra.kids[x + 1], b, rb.kids[y + 1], depth + 1, budget)
+                    if r2 < 0 {
+                        return r2
+                    }
+                    if r2 == 1 {
+                        used[y / 2] = true
+                        found = true
+                    }
+                }
+            }
+            y += 2
+        }
+        if !found {
+            return 0
+        }
+        x += 2
+    }
+    return 1
+}
+
+/// Whether node `ida` of `a` and node `idb` of `b` hold the same value: the same kinds, equal scalars (numbers by value, so `0x10` equals `16`, and NaN equals NaN), sequences equal item by item, and mappings with the same pairs in any order. Custom tags must match; core tags are implied by the kinds. Anchors, styles and comments do not matter. False when either id is missing, or when the comparison needs more than `walk_budget()` node visits.
+pub fn equal(a: &Document, ida: i32, b: &Document, idb: i32) -> bool {
+    var budget = walk_budget()
+    return eq_rec(a, ida, b, idb, 0, &mut budget) == 1
+}
+
+/// Whether two streams hold the same number of documents with `equal` roots.
+pub fn equal_documents(a: &Document, b: &Document) -> bool {
+    if len(a.roots) != len(b.roots) {
+        return false
+    }
+    for i in 0..len(a.roots) {
+        if !equal(a, a.roots[i], b, b.roots[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn size_rec(doc: &Document, id: i32, depth: i32, count: &mut i64, budget: i64) -> i32 {
+    if !valid_id(doc, id) {
+        return 1
+    }
+    if depth > hard_max_depth() {
+        return 2
+    }
+    *count = *count + 1
+    if *count > budget {
+        return 3
+    }
+    let r = &doc.nodes[id]
+    for i in 0..len(r.kids) {
+        let e = size_rec(doc, r.kids[i], depth + 1, count, budget)
+        if e != 0 {
+            return e
+        }
+    }
+    return 0
+}
+
+fn walk_error(code: i32) -> WalkError {
+    if code == 1 {
+        return WalkError::MissingNode
+    }
+    if code == 2 {
+        return WalkError::TooDeep
+    }
+    return WalkError::BudgetExceeded
+}
+
+/// The number of nodes below and including `id` with every alias expanded, as a tree walk such as `to_json` sees them. Stops with `BudgetExceeded` beyond `budget` nodes, so it is a cheap check before expanding an untrusted document.
+pub fn expanded_size(doc: &Document, id: i32, budget: i64) -> Result<i64, WalkError> {
+    var count: i64 = 0
+    let e = size_rec(doc, id, 0, &mut count, budget)
+    if e != 0 {
+        return Result::Err(walk_error(e))
+    }
+    return Result::Ok(count)
+}
+
+// ---------------------------------------------------------------------------
+// JSON output
+// ---------------------------------------------------------------------------
+
+fn json_string(out: &mut bytes, t: &[u8]) {
+    push(out, '"')
+    for c in t {
+        if c == '"' {
+            std::append_str(out, "\\\"")
+        } else {
+            if c == '\\' {
+                std::append_str(out, "\\\\")
+            } else {
+                if c >= 32 {
+                    push(out, c)
+                } else {
+                    if c == '\n' {
+                        std::append_str(out, "\\n")
+                    } else {
+                        if c == '\t' {
+                            std::append_str(out, "\\t")
+                        } else {
+                            if c == '\r' {
+                                std::append_str(out, "\\r")
+                            } else {
+                                std::append_str(out, "\\u00")
+                                push(out, hex_digit((c >> 4) as i32))
+                                push(out, hex_digit((c & 15) as i32))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    push(out, '"')
+}
+
+fn hex_digit(v: i32) -> u8 {
+    if v < 10 {
+        return '0' + v as u8
+    }
+    return 'A' + (v - 10) as u8
+}
+
+fn append_float(out: &mut bytes, x: f64, json: bool) {
+    if x != x {
+        if json {
+            std::append_str(out, "\".nan\"")
+        } else {
+            std::append_str(out, ".nan")
+        }
+        return
+    }
+    if x > 1.7976931348623157e308 || x < -1.7976931348623157e308 {
+        if json {
+            push(out, '"')
+        }
+        if x < 0.0 {
+            push(out, '-')
+        }
+        std::append_str(out, ".inf")
+        if json {
+            push(out, '"')
+        }
+        return
+    }
+    std::append_f64(out, x)
+}
+
+// Whether a float node's text is already a JSON number with its value, so
+// that it can be copied (formatting an f64 is slow).
+fn float_text_ok(doc: &Document, id: i32) -> bool {
+    let n = &doc.nodes[id]
+    if n.tlen == 0 || n.tlen > 40 {
+        return false
+    }
+    let x = n.fval
+    if x != x || x > 1.7976931348623157e308 || x < -1.7976931348623157e308 {
+        return false
+    }
+    let r = json_number(doc.text[n.text:n.text + n.tlen])
+    return r.kind == nk_float()
+}
+
+// The JSON text of a scalar.
+fn json_scalar(doc: &Document, id: i32, out: &mut bytes) {
+    let n = &doc.nodes[id]
+    let k = n.kind
+    if k == nk_null() {
+        std::append_str(out, "null")
+    } else {
+        if k == nk_bool() {
+            if n.ival != 0 {
+                std::append_str(out, "true")
+            } else {
+                std::append_str(out, "false")
+            }
+        } else {
+            if k == nk_int() {
+                if (n.flags & fl_big()) == 0 {
+                    std::append_i64_decimal(out, n.ival)
+                } else {
+                    big_int_json(doc, id, out)
+                }
+            } else {
+                if k == nk_float() {
+                    if float_text_ok(doc, id) {
+                        std::append_byte_slice(out, doc.text[n.text:n.text + n.tlen])
+                    } else {
+                        append_float(out, n.fval, true)
+                    }
+                } else {
+                    json_string(out, doc.text[n.text:n.text + n.tlen])
+                }
+            }
+        }
+    }
+}
+
+// A decimal integer too large for i64 keeps its digits; another form becomes a float.
+fn big_int_json(doc: &Document, id: i32, out: &mut bytes) {
+    let n = &doc.nodes[id]
+    let t = doc.text[n.text:n.text + n.tlen]
+    var i = 0
+    var neg = false
+    if len(t) > 0 && (t[0] == '-' || t[0] == '+') {
+        neg = t[0] == '-'
+        i = 1
+    }
+    if len(t) > i + 1 && t[i] == '0' && (t[i + 1] == 'x' || t[i + 1] == 'o') {
+        append_float(out, n.fval, true)
+        return
+    }
+    while i + 1 < len(t) && t[i] == '0' {
+        i += 1
+    }
+    if neg {
+        push(out, '-')
+    }
+    std::append_byte_slice(out, t[i:len(t)])
+}
+
+struct JsonState {
+    indent: i32,
+    budget: i64,
+    count: i64,
+}
+
+fn json_newline(out: &mut bytes, js: &JsonState, depth: i32) {
+    if js.indent > 0 {
+        push(out, '\n')
+        for i in 0..depth * js.indent {
+            push(out, ' ')
+        }
+    }
+}
+
+fn json_rec(doc: &Document, id: i32, out: &mut bytes, js: &mut JsonState, depth: i32) -> i32 {
+    if !valid_id(doc, id) {
+        return 1
+    }
+    if depth > hard_max_depth() {
+        return 2
+    }
+    js.count = js.count + 1
+    if js.count > js.budget {
+        return 3
+    }
+    let k = doc.nodes[id].kind
+    if k != nk_seq() && k != nk_map() {
+        json_scalar(doc, id, out)
+        return 0
+    }
+    let r = &doc.nodes[id]
+    let n = len(r.kids)
+    if k == nk_seq() {
+        push(out, '[')
+        for i in 0..n {
+            if i > 0 {
+                push(out, ',')
+            }
+            json_newline(out, js, depth + 1)
+            let e = json_rec(doc, r.kids[i], out, js, depth + 1)
+            if e != 0 {
+                return e
+            }
+        }
+        if n > 0 {
+            json_newline(out, js, depth)
+        }
+        push(out, ']')
+        return 0
+    }
+    push(out, '{')
+    var i = 0
+    while i + 1 < n {
+        if i > 0 {
+            push(out, ',')
+        }
+        json_newline(out, js, depth + 1)
+        let key = r.kids[i]
+        let kk = doc.nodes[key].kind
+        if kk == nk_str() {
+            json_scalar(doc, key, out)
+        } else {
+            // Another key becomes the string of its compact JSON.
+            var kt: bytes = seq_new()
+            if kk == nk_seq() || kk == nk_map() {
+                var sub = JsonState { indent: 0, budget: js.budget, count: js.count }
+                let e = json_rec(doc, key, &mut kt, &mut sub, depth + 1)
+                if e != 0 {
+                    return e
+                }
+                js.count = sub.count
+            } else {
+                if kk == nk_float() {
+                    append_float(&mut kt, doc.nodes[key].fval, false)
+                } else {
+                    json_scalar(doc, key, &mut kt)
+                }
+            }
+            json_string(out, &kt)
+        }
+        push(out, ':')
+        if js.indent > 0 {
+            push(out, ' ')
+        }
+        let e = json_rec(doc, r.kids[i + 1], out, js, depth + 1)
+        if e != 0 {
+            return e
+        }
+        i += 2
+    }
+    if n > 0 {
+        json_newline(out, js, depth)
+    }
+    push(out, '}')
+    return 0
+}
+
+/// Appends node `id` as compact JSON. A float keeps its source spelling when that is a JSON number (`1e3`); others are written as the shortest text that reads back the same (`.5` as `0.5`). Mappings become objects with their keys as strings (a non-string key becomes the text of its JSON, so `1: a` gives `{"1":"a"}`); aliases are expanded; `.inf`, `-.inf` and `.nan` become the strings `".inf"`, `"-.inf"` and `".nan"`. An integer beyond `i64` keeps its decimal digits. Stops with an error after `walk_budget()` nodes; `out` then holds part of the output.
+pub fn to_json(doc: &Document, id: i32, out: &mut bytes) -> Result<bool, WalkError> {
+    var js = JsonState { indent: 0, budget: walk_budget(), count: 0 }
+    let e = json_rec(doc, id, out, &mut js, 0)
+    if e != 0 {
+        return Result::Err(walk_error(e))
+    }
+    return Result::Ok(true)
+}
+
+/// `to_json` with each member on its own line, indented by `indent` spaces per level (clamped to 1..16).
+pub fn to_json_pretty(doc: &Document, id: i32, indent: i32, out: &mut bytes) -> Result<bool, WalkError> {
+    var ind = indent
+    if ind < 1 {
+        ind = 1
+    }
+    if ind > 16 {
+        ind = 16
+    }
+    var js = JsonState { indent: ind, budget: walk_budget(), count: 0 }
+    let e = json_rec(doc, id, out, &mut js, 0)
+    if e != 0 {
+        return Result::Err(walk_error(e))
+    }
+    return Result::Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Emitter
+// ---------------------------------------------------------------------------
+
+struct Em {
+    w: i32,
+    flow: bool,
+    indent_seq: bool,
+    literal: bool,
+    refs: [i32],
+    name_of: [i32],
+    names: [bytes],
+    used: std::ByteMap,
+    touched: [i32],
+}
+
+// The code point at b[i] and its length (1 for an ASCII byte or a bad sequence).
+struct Cp {
+    cp: i32,
+    n: i32,
+}
+
+fn decode_at(b: &[u8], i: i32) -> Cp {
+    let c = b[i]
+    if c < 128 {
+        return Cp { cp: c as i32, n: 1 }
+    }
+    var need = 0
+    var cp: i32 = 0
+    if c >= 192 && c < 224 {
+        need = 1
+        cp = (c as i32) & 31
+    } else {
+        if c >= 224 && c < 240 {
+            need = 2
+            cp = (c as i32) & 15
+        } else {
+            need = 3
+            cp = (c as i32) & 7
+        }
+    }
+    for k in 1..need + 1 {
+        if i + k >= len(b) {
+            return Cp { cp: c as i32, n: 1 }
+        }
+        cp = (cp << 6) | ((b[i + k] as i32) & 63)
+    }
+    return Cp { cp: cp, n: need + 1 }
+}
+
+// A character that may appear unescaped in a plain, single-quoted or block
+// scalar written by the emitter. Tab is handled by the callers.
+fn printable_cp(cp: i32) -> bool {
+    if cp < 32 || cp == 127 {
+        return false
+    }
+    if cp >= 128 && cp <= 159 {
+        return false
+    }
+    return cp != 8232 && cp != 8233 && cp != 65279 && cp != 65534 && cp != 65535
+}
+
+// 0: every character printable (tabs allowed); 1: also has a line feed; 2: needs escapes.
+fn text_class(t: &[u8]) -> i32 {
+    var nl = false
+    var i = 0
+    while i < len(t) {
+        let d = decode_at(t, i)
+        if d.cp == 10 {
+            nl = true
+        } else {
+            if d.cp != 9 && !printable_cp(d.cp) {
+                return 2
+            }
+        }
+        i += d.n
+    }
+    if nl {
+        return 1
+    }
+    return 0
+}
+
+fn is_yaml11_bool(t: &[u8]) -> bool {
+    let n = len(t)
+    if n == 0 || n > 3 {
+        return false
+    }
+    var low: bytes = seq_new()
+    std::append_byte_slice(&mut low, t)
+    std::bytes_lower_ascii(&mut low)
+    // Mixed case such as "yEs" is not a YAML 1.1 boolean, but quoting it is harmless.
+    return std::bytes_eq_str(&low, "y") || std::bytes_eq_str(&low, "n") || std::bytes_eq_str(&low, "yes") ||
+        std::bytes_eq_str(&low, "no") || std::bytes_eq_str(&low, "on") || std::bytes_eq_str(&low, "off")
+}
+
+// Text that a YAML 1.1 reader may take for a number or a date (`1_000`,
+// `1:20`, `0b101`, `2002-04-28`): quoted so that other tools agree.
+fn looks_numeric(t: &[u8]) -> bool {
+    let n = len(t)
+    var i = 0
+    if t[0] == '-' || t[0] == '+' || t[0] == '.' {
+        i = 1
+    }
+    if i >= n || !(is_digit(t[i]) || t[i] == '.') {
+        return false
+    }
+    for k in 0..n {
+        let c = t[k]
+        if !(is_digit(c) || hex_val(c) >= 0 || c == '_' || c == ':' || c == '.' || c == '-' || c == '+' || c == ' ' ||
+            c == 'x' || c == 'X' || c == 'o' || c == 'O' || c == 't' || c == 'T' || c == 'z' || c == 'Z') {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether `t` can be written as a plain scalar and read back as the same string.
+fn plain_ok(t: &[u8], flow: bool) -> bool {
+    let n = len(t)
+    if n == 0 {
+        return false
+    }
+    if text_class(t) != 0 {
+        return false
+    }
+    let c = t[0]
+    if is_blank(c) || is_blank(t[n - 1]) {
+        return false
+    }
+    if c == ',' || c == '[' || c == ']' || c == '{' || c == '}' || c == '#' || c == '&' || c == '*' || c == '!' ||
+        c == '|' || c == '>' || c == '\'' || c == '"' || c == '%' || c == '@' || c == '`' {
+        return false
+    }
+    if c == '-' || c == '?' || c == ':' {
+        if n == 1 || is_blank(t[1]) || (flow && is_flow_ind(t[1])) {
+            return false
+        }
+    }
+    if std::bytes_starts_with_str(t, "---") || std::bytes_starts_with_str(t, "...") {
+        return false
+    }
+    if t[n - 1] == ':' {
+        return false
+    }
+    for i in 0..n {
+        let ch = t[i]
+        // A tab is allowed inside a YAML 1.2 plain scalar, but YAML 1.1 readers reject it.
+        if ch == '\t' {
+            return false
+        }
+        if ch == ':' && i + 1 < n && (is_blank(t[i + 1]) || (flow && is_flow_ind(t[i + 1]))) {
+            return false
+        }
+        if ch == '#' && i > 0 && is_blank(t[i - 1]) {
+            return false
+        }
+        // In a flow collection, YAML 1.1 readers end a plain scalar at `?` and `:`.
+        if flow && (is_flow_ind(ch) || ch == '?' || ch == ':') {
+            return false
+        }
+    }
+    if std::bytes_eq_str(t, "<<") || is_yaml11_bool(t) || looks_numeric(t) {
+        return false
+    }
+    // It must read back as a string under every schema.
+    let r = resolve_plain(t, 0)
+    if r.kind != nk_str() {
+        return false
+    }
+    let j = resolve_plain(t, 1)
+    return j.kind == nk_str()
+}
+
+fn write_single(out: &mut bytes, t: &[u8]) {
+    push(out, '\'')
+    for c in t {
+        if c == '\'' {
+            push(out, '\'')
+        }
+        push(out, c)
+    }
+    push(out, '\'')
+}
+
+fn write_double(out: &mut bytes, t: &[u8]) {
+    push(out, '"')
+    var i = 0
+    while i < len(t) {
+        let d = decode_at(t, i)
+        let cp = d.cp
+        if cp == 34 {
+            std::append_str(out, "\\\"")
+        } else {
+            if cp == 92 {
+                std::append_str(out, "\\\\")
+            } else {
+                if printable_cp(cp) {
+                    std::append_byte_slice(out, t[i:i + d.n])
+                } else {
+                    write_escape(out, cp)
+                }
+            }
+        }
+        i += d.n
+    }
+    push(out, '"')
+}
+
+fn write_escape(out: &mut bytes, cp: i32) {
+    if cp == 0 { std::append_str(out, "\\0") return }
+    if cp == 7 { std::append_str(out, "\\a") return }
+    if cp == 8 { std::append_str(out, "\\b") return }
+    if cp == 9 { std::append_str(out, "\\t") return }
+    if cp == 10 { std::append_str(out, "\\n") return }
+    if cp == 11 { std::append_str(out, "\\v") return }
+    if cp == 12 { std::append_str(out, "\\f") return }
+    if cp == 13 { std::append_str(out, "\\r") return }
+    if cp == 27 { std::append_str(out, "\\e") return }
+    if cp == 133 { std::append_str(out, "\\N") return }
+    if cp == 8232 { std::append_str(out, "\\L") return }
+    if cp == 8233 { std::append_str(out, "\\P") return }
+    if cp < 256 {
+        std::append_str(out, "\\x")
+        push(out, hex_digit((cp >> 4) & 15))
+        push(out, hex_digit(cp & 15))
+        return
+    }
+    std::append_str(out, "\\u")
+    push(out, hex_digit((cp >> 12) & 15))
+    push(out, hex_digit((cp >> 8) & 15))
+    push(out, hex_digit((cp >> 4) & 15))
+    push(out, hex_digit(cp & 15))
+}
+
+fn spaces(out: &mut bytes, n: i32) {
+    for i in 0..n {
+        push(out, ' ')
+    }
+}
+
+// Counts the references to each node of one document, without expanding
+// shared nodes. Returns an error code (2: too deep, 1: missing node) or 0.
+fn count_refs(em: &mut Em, doc: &Document, id: i32, depth: i32) -> i32 {
+    if !valid_id(doc, id) {
+        return 1
+    }
+    if depth > hard_max_depth() {
+        return 2
+    }
+    if em.refs[id] == 0 {
+        push(em.touched, id)
+    }
+    em.refs[id] = em.refs[id] + 1
+    if em.refs[id] > 1 {
+        return 0
+    }
+    let r = &doc.nodes[id]
+    for i in 0..len(r.kids) {
+        let e = count_refs(em, doc, r.kids[i], depth + 1)
+        if e != 0 {
+            return e
+        }
+    }
+    return 0
+}
+
+fn reset_refs(em: &mut Em) {
+    for i in 0..len(em.touched) {
+        let id = em.touched[i]
+        em.refs[id] = 0
+        em.name_of[id] = -1
+    }
+    em.touched = seq_new()
+    em.names = seq_new()
+    em.used = std::byte_map_new()
+}
+
+fn is_anchor_char(c: u8) -> bool {
+    return c > 32 && c != 127 && !is_flow_ind(c)
+}
+
+// Gives node `id` an anchor name: its own if it has a usable one, else a new one.
+fn assign_anchor(em: &mut Em, doc: &Document, id: i32) {
+    var name: bytes = seq_new()
+    let n = &doc.nodes[id]
+    var ok = n.anchor_len > 0
+    if ok {
+        let a = doc.text[n.anchor:n.anchor + n.anchor_len]
+        for c in a {
+            if !is_anchor_char(c) {
+                ok = false
+            }
+        }
+        if ok && !std::byte_map_contains(&em.used, a) {
+            std::append_byte_slice(&mut name, a)
+        } else {
+            ok = false
+        }
+    }
+    if !ok {
+        var k = len(em.names) + 1
+        while true {
+            name = seq_new()
+            std::append_str(&mut name, "id")
+            if k < 100 {
+                push(name, '0')
+            }
+            if k < 10 {
+                push(name, '0')
+            }
+            std::append_i64_decimal(&mut name, k as i64)
+            if !std::byte_map_contains(&em.used, &name) {
+                break
+            }
+            k += 1
+        }
+    }
+    let u = std::byte_map_put(&mut em.used, &name, 1)
+    em.name_of[id] = len(em.names)
+    push(em.names, name)
+}
+
+// Writes a tag in the shortest form that reads back as the same tag.
+fn write_tag(out: &mut bytes, t: &[u8]) {
+    let n = len(t)
+    var from = -1
+    var handle = 0
+    if std::bytes_starts_with_str(t, "tag:yaml.org,2002:") && n > 18 {
+        from = 18
+        handle = 2
+    } else {
+        if n > 1 && t[0] == '!' {
+            from = 1
+            handle = 1
+        }
+    }
+    if from >= 0 {
+        var short = true
+        for i in from..n {
+            let c = t[i]
+            if !is_uri_char(c) || c == '!' || is_flow_ind(c) {
+                short = false
+            }
+        }
+        if short {
+            if handle == 2 {
+                std::append_str(out, "!!")
+            } else {
+                push(out, '!')
+            }
+            std::append_byte_slice(out, t[from:n])
+            return
+        }
+    }
+    std::append_str(out, "!<")
+    for c in t {
+        if is_uri_char(c) {
+            push(out, c)
+        } else {
+            push(out, '%')
+            push(out, hex_digit((c >> 4) as i32))
+            push(out, hex_digit((c & 15) as i32))
+        }
+    }
+    push(out, '>')
+}
+
+// Writes the anchor (if the node is shared) and custom tag of a node, each
+// followed by a space. Returns whether anything was written.
+// Whether node `id` is written with an anchor and then as aliases: a
+// collection reached more than once, or a scalar that had an anchor in the
+// source. Another shared scalar is simply written again.
+fn is_shared(em: &Em, doc: &Document, id: i32) -> bool {
+    if em.refs[id] < 2 {
+        return false
+    }
+    let k = doc.nodes[id].kind
+    return k == nk_seq() || k == nk_map() || doc.nodes[id].anchor_len > 0
+}
+
+fn write_props(em: &mut Em, doc: &Document, id: i32, out: &mut bytes) -> bool {
+    var any = false
+    if is_shared(em, doc, id) {
+        assign_anchor(em, doc, id)
+        push(out, '&')
+        let k = em.name_of[id]
+        let nm = &em.names[k]
+        std::append_bytes(out, nm)
+        push(out, ' ')
+        any = true
+    }
+    let n = &doc.nodes[id]
+    if (n.flags & fl_tag()) != 0 && (n.flags & fl_core_tag()) == 0 {
+        write_tag(out, doc.text[n.tag:n.tag + n.tag_len])
+        push(out, ' ')
+        any = true
+    }
+    return any
+}
+
+fn write_alias(em: &Em, id: i32, out: &mut bytes) {
+    push(out, '*')
+    let k = em.name_of[id]
+    let nm = &em.names[k]
+    std::append_bytes(out, nm)
+}
+
+// Whether node `id` is next written as an alias (it was already written in this document).
+fn is_alias_now(em: &Em, id: i32) -> bool {
+    return em.name_of[id] >= 0
+}
+
+// Writes a scalar on one line: plain if possible, else quoted.
+fn write_scalar_inline(doc: &Document, id: i32, out: &mut bytes, flow: bool) {
+    let n = &doc.nodes[id]
+    let k = n.kind
+    if k == nk_null() {
+        std::append_str(out, "null")
+        return
+    }
+    if k == nk_bool() {
+        if n.ival != 0 {
+            std::append_str(out, "true")
+        } else {
+            std::append_str(out, "false")
+        }
+        return
+    }
+    if k == nk_int() {
+        if (n.flags & fl_big()) == 0 {
+            std::append_i64_decimal(out, n.ival)
+        } else {
+            std::append_byte_slice(out, doc.text[n.text:n.text + n.tlen])
+        }
+        return
+    }
+    if k == nk_float() {
+        if float_text_ok(doc, id) {
+            std::append_byte_slice(out, doc.text[n.text:n.text + n.tlen])
+        } else {
+            append_float(out, n.fval, false)
+        }
+        return
+    }
+    let t = doc.text[n.text:n.text + n.tlen]
+    if plain_ok(t, flow) {
+        std::append_byte_slice(out, t)
+        return
+    }
+    if text_class(t) == 0 {
+        write_single(out, t)
+        return
+    }
+    write_double(out, t)
+}
+
+// Whether a string is written as a literal block scalar.
+fn use_literal(em: &Em, doc: &Document, id: i32) -> bool {
+    if !em.literal || em.flow || doc.nodes[id].kind != nk_str() {
+        return false
+    }
+    let n = &doc.nodes[id]
+    let t = doc.text[n.text:n.text + n.tlen]
+    if text_class(t) != 1 {
+        return false
+    }
+    for c in t {
+        if c != ' ' && c != '\n' && c != '\t' {
+            return true
+        }
+    }
+    return false
+}
+
+// Writes a literal block scalar: the header, then the lines at column `col`.
+// `indicator` is the indentation indicator to write when one is needed.
+fn write_literal(doc: &Document, id: i32, out: &mut bytes, col: i32, indicator: i32) {
+    let n = &doc.nodes[id]
+    let t = doc.text[n.text:n.text + n.tlen]
+    let len_t = len(t)
+    push(out, '|')
+    if t[0] == ' ' || t[0] == '\n' {
+        push(out, '0' + indicator as u8)
+    }
+    if t[len_t - 1] != '\n' {
+        push(out, '-')
+    } else {
+        if len_t >= 2 && t[len_t - 2] == '\n' {
+            push(out, '+')
+        }
+    }
+    push(out, '\n')
+    var start = 0
+    var i = 0
+    while i <= len_t {
+        if i == len_t || t[i] == '\n' {
+            if i == len_t && start == len_t {
+                break
+            }
+            if i > start {
+                spaces(out, col)
+                std::append_byte_slice(out, t[start:i])
+            }
+            push(out, '\n')
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+// Writes a collection in flow style, or any node on one line.
+fn emit_flow(em: &mut Em, doc: &Document, id: i32, out: &mut bytes, depth: i32) -> i32 {
+    if depth > hard_max_depth() {
+        return 2
+    }
+    if is_alias_now(em, id) {
+        write_alias(em, id, out)
+        return 0
+    }
+    let props = write_props(em, doc, id, out)
+    return emit_flow_content(em, doc, id, out, depth)
+}
+
+// The value of a node in flow style, after its properties.
+fn emit_flow_content(em: &mut Em, doc: &Document, id: i32, out: &mut bytes, depth: i32) -> i32 {
+    let k = doc.nodes[id].kind
+    if k != nk_seq() && k != nk_map() {
+        write_scalar_inline(doc, id, out, true)
+        return 0
+    }
+    var kids: [i32] = seq_new()
+    {
+        let r = &doc.nodes[id]
+        for i in 0..len(r.kids) {
+            push(kids, r.kids[i])
+        }
+    }
+    let n = len(kids)
+    if k == nk_seq() {
+        push(out, '[')
+        for i in 0..n {
+            if i > 0 {
+                std::append_str(out, ", ")
+            }
+            let e = emit_flow(em, doc, kids[i], out, depth + 1)
+            if e != 0 {
+                return e
+            }
+        }
+        push(out, ']')
+        return 0
+    }
+    push(out, '{')
+    var i = 0
+    while i + 1 < n {
+        if i > 0 {
+            std::append_str(out, ", ")
+        }
+        let key = kids[i]
+        if !simple_key(em, doc, key) {
+            std::append_str(out, "? ")
+        }
+        let alias = is_alias_now(em, key)
+        let e = emit_flow(em, doc, key, out, depth + 1)
+        if e != 0 {
+            return e
+        }
+        if alias {
+            push(out, ' ')
+        }
+        std::append_str(out, ": ")
+        let e2 = emit_flow(em, doc, kids[i + 1], out, depth + 1)
+        if e2 != 0 {
+            return e2
+        }
+        i += 2
+    }
+    push(out, '}')
+    return 0
+}
+
+// Whether a key can be written as an implicit key: a scalar (or an alias)
+// on one line, well under the 1024-character limit of implicit keys.
+fn simple_key(em: &Em, doc: &Document, id: i32) -> bool {
+    if is_alias_now(em, id) {
+        return true
+    }
+    let n = &doc.nodes[id]
+    if n.kind == nk_seq() || n.kind == nk_map() {
+        return false
+    }
+    return n.tlen + n.tag_len + n.anchor_len < 900
+}
+
+// Writes node `id` in block style. `mode` 0: at the start of a line, at the
+// root; 1: after "- ", "? " or ": " written at column `col`; 2: after "key:"
+// for a mapping at column `col`. Ends with a line break.
+fn emit_block(em: &mut Em, doc: &Document, id: i32, out: &mut bytes, mode: i32, col: i32, depth: i32) -> i32 {
+    if depth > hard_max_depth() {
+        return 2
+    }
+    if mode == 2 {
+        push(out, ' ')
+    }
+    if is_alias_now(em, id) {
+        write_alias(em, id, out)
+        push(out, '\n')
+        return 0
+    }
+    let props = write_props(em, doc, id, out)
+    let k = doc.nodes[id].kind
+    var nkids = 0
+    {
+        let r = &doc.nodes[id]
+        nkids = len(r.kids)
+    }
+    if em.flow || (k != nk_seq() && k != nk_map()) || nkids == 0 {
+        if use_literal(em, doc, id) {
+            var base = col
+            if mode == 0 {
+                base = 0
+            }
+            write_literal(doc, id, out, base + em.w, em.w)
+            return 0
+        }
+        if k == nk_seq() || k == nk_map() {
+            let e = emit_flow_content(em, doc, id, out, depth)
+            push(out, '\n')
+            return e
+        }
+        write_scalar_inline(doc, id, out, false)
+        push(out, '\n')
+        return 0
+    }
+    // A block collection.
+    var child = 0
+    var inline = false
+    if props {
+        // The properties end the line; the collection starts on the next one.
+        let last = len(out) - 1
+        if last >= 0 && out[last] == ' ' {
+            let p = pop(out)
+        }
+        push(out, '\n')
+        if mode == 0 {
+            child = 0
+        } else {
+            child = col + em.w
+        }
+    } else {
+        if mode == 0 {
+            child = 0
+        } else {
+            if mode == 1 {
+                child = col + 2
+                inline = true
+            } else {
+                // After "key:" (the space written above is dropped).
+                let p = pop(out)
+                push(out, '\n')
+                child = col + em.w
+                if k == nk_seq() && !em.indent_seq {
+                    child = col
+                }
+            }
+        }
+    }
+    if k == nk_seq() {
+        return emit_block_seq(em, doc, id, out, child, inline, depth)
+    }
+    return emit_block_map(em, doc, id, out, child, inline, depth)
+}
+
+fn emit_block_seq(em: &mut Em, doc: &Document, id: i32, out: &mut bytes, col: i32, inline: bool, depth: i32) -> i32 {
+    var kids: [i32] = seq_new()
+    {
+        let r = &doc.nodes[id]
+        for i in 0..len(r.kids) {
+            push(kids, r.kids[i])
+        }
+    }
+    for i in 0..len(kids) {
+        if i > 0 || !inline {
+            spaces(out, col)
+        }
+        std::append_str(out, "- ")
+        let e = emit_block(em, doc, kids[i], out, 1, col, depth + 1)
+        if e != 0 {
+            return e
+        }
+    }
+    return 0
+}
+
+fn emit_block_map(em: &mut Em, doc: &Document, id: i32, out: &mut bytes, col: i32, inline: bool, depth: i32) -> i32 {
+    var kids: [i32] = seq_new()
+    {
+        let r = &doc.nodes[id]
+        for i in 0..len(r.kids) {
+            push(kids, r.kids[i])
+        }
+    }
+    var i = 0
+    while i + 1 < len(kids) {
+        if i > 0 || !inline {
+            spaces(out, col)
+        }
+        let key = kids[i]
+        if simple_key(em, doc, key) {
+            let alias = is_alias_now(em, key)
+            if alias {
+                write_alias(em, key, out)
+            } else {
+                // A scalar key, with the plain-scalar rules of block context.
+                let props = write_props(em, doc, key, out)
+                write_scalar_inline(doc, key, out, false)
+            }
+            if alias {
+                push(out, ' ')
+            }
+            push(out, ':')
+            let e2 = emit_block(em, doc, kids[i + 1], out, 2, col, depth + 1)
+            if e2 != 0 {
+                return e2
+            }
+        } else {
+            std::append_str(out, "? ")
+            let e = emit_block(em, doc, key, out, 1, col, depth + 1)
+            if e != 0 {
+                return e
+            }
+            spaces(out, col)
+            std::append_str(out, ": ")
+            let e2 = emit_block(em, doc, kids[i + 1], out, 1, col, depth + 1)
+            if e2 != 0 {
+                return e2
+            }
+        }
+        i += 2
+    }
+    return 0
+}
+
+/// Writes the whole stream as YAML with `emit_options()`: block style, two-space indentation, `---` only between documents. Shared nodes are written once with an anchor and then as aliases. Strings are quoted whenever they would otherwise read back as something else (`"true"`, `"0x10"`, `"yes"`, `""`), multi-line strings become literal blocks, and the result reads back as an `equal` stream.
+pub fn emit(doc: &Document, out: &mut bytes) -> Result<bool, WalkError> {
+    let o = emit_options()
+    return emit_with(doc, &o, out)
+}
+
+/// `emit` with the given options.
+pub fn emit_with(doc: &Document, options: &EmitOptions, out: &mut bytes) -> Result<bool, WalkError> {
+    var w = options.indent
+    if w < 2 {
+        w = 2
+    }
+    if w > 9 {
+        w = 9
+    }
+    var em = Em {
+        w: w,
+        flow: options.flow,
+        indent_seq: options.indent_sequences,
+        literal: options.literal_strings,
+        refs: seq_new(),
+        name_of: seq_new(),
+        names: seq_new(),
+        used: std::byte_map_new(),
+        touched: seq_new(),
+    }
+    for i in 0..len(doc.nodes) {
+        push(em.refs, 0)
+        push(em.name_of, -1)
+    }
+    let nd = len(doc.roots)
+    for d in 0..nd {
+        let root = doc.roots[d]
+        reset_refs(&mut em)
+        let c = count_refs(&mut em, doc, root, 0)
+        if c != 0 {
+            return Result::Err(walk_error(c))
+        }
+        if nd > 1 || options.explicit_start {
+            std::append_str(out, "---\n")
+        }
+        let e = emit_block(&mut em, doc, root, out, 0, 0, 0)
+        if e != 0 {
+            return Result::Err(walk_error(e))
+        }
+    }
+    return Result::Ok(true)
+}
+
+/// Writes one node and what it contains as a YAML document of its own, with the given options. Nodes shared inside it are written with anchors and aliases.
+pub fn emit_node(doc: &Document, id: i32, options: &EmitOptions, out: &mut bytes) -> Result<bool, WalkError> {
+    if !valid_id(doc, id) {
+        return Result::Err(WalkError::MissingNode)
+    }
+    var w = options.indent
+    if w < 2 {
+        w = 2
+    }
+    if w > 9 {
+        w = 9
+    }
+    var em = Em {
+        w: w,
+        flow: options.flow,
+        indent_seq: options.indent_sequences,
+        literal: options.literal_strings,
+        refs: seq_new(),
+        name_of: seq_new(),
+        names: seq_new(),
+        used: std::byte_map_new(),
+        touched: seq_new(),
+    }
+    for i in 0..len(doc.nodes) {
+        push(em.refs, 0)
+        push(em.name_of, -1)
+    }
+    let c = count_refs(&mut em, doc, id, 0)
+    if c != 0 {
+        return Result::Err(walk_error(c))
+    }
+    if options.explicit_start {
+        std::append_str(out, "---\n")
+    }
+    let e = emit_block(&mut em, doc, id, out, 0, 0, 0)
+    if e != 0 {
+        return Result::Err(walk_error(e))
+    }
+    return Result::Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Building and changing documents
+// ---------------------------------------------------------------------------
+
+/// A new stream with one document whose root, id 0, is null. Make the root a mapping with `set_map(&mut doc, 0)` (or an array, or a scalar) and add to it.
+pub fn new_document() -> Document {
+    var doc = Document { nodes: seq_new(), text: seq_new(), roots: seq_new() }
+    let r = add_document(&mut doc)
+    return doc
+}
+
+/// Appends a document with a null root to the stream and returns the root's id.
+pub fn add_document(doc: &mut Document) -> i32 {
+    push(doc.nodes, blank_node(nk_null(), st_any()))
+    let id = len(doc.nodes) - 1
+    let t = len(doc.text)
+    std::append_str(&mut doc.text, "null")
+    doc.nodes[id].text = t
+    doc.nodes[id].tlen = 4
+    push(doc.roots, id)
+    return id
+}
+
+// Turns node `id` into a scalar of kind `k` with text `t`, dropping its children.
+fn reset_scalar(doc: &mut Document, id: i32, k: u8, t: &[u8]) {
+    let at = len(doc.text)
+    std::append_byte_slice(&mut doc.text, t)
+    {
+        let w = &mut doc.nodes[id]
+        w.kind = k
+        w.style = st_any()
+        w.flags = w.flags & (fl_tag() | fl_core_tag())
+        w.text = at
+        w.tlen = len(t)
+        w.ival = 0
+        w.fval = 0.0
+        w.kids = seq_new()
+    }
+    // A core tag that no longer fits the kind is dropped.
+    if (doc.nodes[id].flags & fl_core_tag()) != 0 {
+        doc.nodes[id].flags = doc.nodes[id].flags & (255 - fl_tag() - fl_core_tag())
+    }
+}
+
+/// Makes node `id` null, in place: every alias of it sees the change. False if `id` names no node.
+pub fn set_null(doc: &mut Document, id: i32) -> bool {
+    if !valid_id(doc, id) {
+        return false
+    }
+    let t = std::bytes_from_str("null")
+    reset_scalar(doc, id, nk_null(), &t)
+    return true
+}
+
+/// Makes node `id` the boolean `value`, in place.
+pub fn set_bool(doc: &mut Document, id: i32, value: bool) -> bool {
+    if !valid_id(doc, id) {
+        return false
+    }
+    var t: bytes = seq_new()
+    if value {
+        std::append_str(&mut t, "true")
+    } else {
+        std::append_str(&mut t, "false")
+    }
+    reset_scalar(doc, id, nk_bool(), &t)
+    if value {
+        doc.nodes[id].ival = 1
+    }
+    return true
+}
+
+/// Makes node `id` the integer `value`, in place.
+pub fn set_i64(doc: &mut Document, id: i32, value: i64) -> bool {
+    if !valid_id(doc, id) {
+        return false
+    }
+    var t: bytes = seq_new()
+    std::append_i64_decimal(&mut t, value)
+    reset_scalar(doc, id, nk_int(), &t)
+    doc.nodes[id].ival = value
+    return true
+}
+
+/// Makes node `id` the float `value` (NaN and the infinities included), in place.
+pub fn set_f64(doc: &mut Document, id: i32, value: f64) -> bool {
+    if !valid_id(doc, id) {
+        return false
+    }
+    var t: bytes = seq_new()
+    append_float(&mut t, value, false)
+    reset_scalar(doc, id, nk_float(), &t)
+    doc.nodes[id].fval = value
+    return true
+}
+
+/// Makes node `id` the string `value`, in place.
+pub fn set_str(doc: &mut Document, id: i32, value: &str) -> bool {
+    let b = std::bytes_from_str(value)
+    return set_string(doc, id, &b)
+}
+
+/// Makes node `id` the string `value`, given as bytes. False, changing nothing, if `value` is not UTF-8.
+pub fn set_string(doc: &mut Document, id: i32, value: &[u8]) -> bool {
+    if !valid_id(doc, id) {
+        return false
+    }
+    let chk = check_text(value, false)
+    if chk.at >= 0 {
+        return false
+    }
+    reset_scalar(doc, id, nk_str(), value)
+    return true
+}
+
+fn reset_collection(doc: &mut Document, id: i32, k: u8) -> bool {
+    if !valid_id(doc, id) {
+        return false
+    }
+    let e: bytes = seq_new()
+    reset_scalar(doc, id, k, &e)
+    return true
+}
+
+/// Makes node `id` an empty array, in place (its old items stay in the arena, unreachable from it).
+pub fn set_array(doc: &mut Document, id: i32) -> bool {
+    return reset_collection(doc, id, nk_seq())
+}
+
+/// Makes node `id` an empty mapping, in place.
+pub fn set_map(doc: &mut Document, id: i32) -> bool {
+    return reset_collection(doc, id, nk_map())
+}
+
+// A new null node, not yet attached.
+fn fresh(doc: &mut Document) -> i32 {
+    push(doc.nodes, blank_node(nk_null(), st_any()))
+    let id = len(doc.nodes) - 1
+    let t = len(doc.text)
+    std::append_str(&mut doc.text, "null")
+    doc.nodes[id].text = t
+    doc.nodes[id].tlen = 4
+    return id
+}
+
+// Points the pair with string key `key` at `value`, adding the pair if needed.
+fn put_pair(doc: &mut Document, map: i32, key: &[u8], value: i32) {
+    let at = find_pair(doc, map, key)
+    if at >= 0 {
+        let w = &mut doc.nodes[map]
+        w.kids[2 * at + 1] = value
+        return
+    }
+    let k = fresh(doc)
+    let ok = set_string(doc, k, key)
+    let w = &mut doc.nodes[map]
+    push(w.kids, k)
+    push(w.kids, value)
+}
+
+// The new node for `map_set_*`, or -1 when `map` is not a mapping or `key` not UTF-8.
+fn map_slot(doc: &mut Document, map: i32, key: &str) -> i32 {
+    if nkind(doc, map) != nk_map() {
+        return -1
+    }
+    let k = std::bytes_from_str(key)
+    let v = fresh(doc)
+    put_pair(doc, map, &k, v)
+    return v
+}
+
+/// Sets `key` of mapping `map` to null and returns the new value's id; -1 if `map` is not a mapping. An existing pair whose key is written `key` gets the new value (an alias elsewhere to the old value still sees the old value); otherwise a pair with a string key is appended.
+pub fn map_set_null(doc: &mut Document, map: i32, key: &str) -> i32 {
+    return map_slot(doc, map, key)
+}
+
+/// Sets `key` of mapping `map` to a boolean; see `map_set_null`.
+pub fn map_set_bool(doc: &mut Document, map: i32, key: &str, value: bool) -> i32 {
+    let v = map_slot(doc, map, key)
+    if v >= 0 {
+        let ok = set_bool(doc, v, value)
+    }
+    return v
+}
+
+/// Sets `key` of mapping `map` to an integer; see `map_set_null`.
+pub fn map_set_i64(doc: &mut Document, map: i32, key: &str, value: i64) -> i32 {
+    let v = map_slot(doc, map, key)
+    if v >= 0 {
+        let ok = set_i64(doc, v, value)
+    }
+    return v
+}
+
+/// Sets `key` of mapping `map` to a float; see `map_set_null`.
+pub fn map_set_f64(doc: &mut Document, map: i32, key: &str, value: f64) -> i32 {
+    let v = map_slot(doc, map, key)
+    if v >= 0 {
+        let ok = set_f64(doc, v, value)
+    }
+    return v
+}
+
+/// Sets `key` of mapping `map` to a string; see `map_set_null`.
+pub fn map_set_str(doc: &mut Document, map: i32, key: &str, value: &str) -> i32 {
+    let v = map_slot(doc, map, key)
+    if v >= 0 {
+        let ok = set_str(doc, v, value)
+    }
+    return v
+}
+
+/// Sets `key` of mapping `map` to a new empty array and returns its id; see `map_set_null`.
+pub fn map_set_array(doc: &mut Document, map: i32, key: &str) -> i32 {
+    let v = map_slot(doc, map, key)
+    if v >= 0 {
+        let ok = set_array(doc, v)
+    }
+    return v
+}
+
+/// Sets `key` of mapping `map` to a new empty mapping and returns its id; see `map_set_null`.
+pub fn map_set_map(doc: &mut Document, map: i32, key: &str) -> i32 {
+    let v = map_slot(doc, map, key)
+    if v >= 0 {
+        let ok = set_map(doc, v)
+    }
+    return v
+}
+
+// Whether `target` can be reached from `from` (including `from == target`).
+fn reaches(doc: &Document, from: i32, target: i32) -> bool {
+    var seen: [bool] = seq_new()
+    for i in 0..len(doc.nodes) {
+        push(seen, false)
+    }
+    var todo: [i32] = seq_new()
+    push(todo, from)
+    seen[from] = true
+    while len(todo) > 0 {
+        var id = 0
+        match pop(todo) {
+            Some(v) => { id = v }
+            None => { }
+        }
+        if id == target {
+            return true
+        }
+        let r = &doc.nodes[id]
+        for i in 0..len(r.kids) {
+            let k = r.kids[i]
+            if !seen[k] {
+                seen[k] = true
+                push(todo, k)
+            }
+        }
+    }
+    return false
+}
+
+/// Sets `key` of mapping `map` to the existing node `node`, which is then shared: `emit` writes it once with an anchor and then as aliases. Returns `node`, or -1 if `map` is not a mapping, `node` names no node, or `map` is inside `node` (which would make a cycle).
+pub fn map_set_node(doc: &mut Document, map: i32, key: &str, node: i32) -> i32 {
+    if nkind(doc, map) != nk_map() || !valid_id(doc, node) || reaches(doc, node, map) {
+        return -1
+    }
+    let k = std::bytes_from_str(key)
+    put_pair(doc, map, &k, node)
+    return node
+}
+
+/// Removes the first pair of mapping `map` whose key is a scalar written as `key`. False if there is none.
+pub fn map_remove(doc: &mut Document, map: i32, key: &str) -> bool {
+    let k = std::bytes_from_str(key)
+    let at = find_pair(doc, map, &k)
+    if at < 0 {
+        return false
+    }
+    let w = &mut doc.nodes[map]
+    var kids: [i32] = seq_new()
+    for i in 0..len(w.kids) {
+        if i != 2 * at && i != 2 * at + 1 {
+            push(kids, w.kids[i])
+        }
+    }
+    w.kids = kids
+    return true
+}
+
+// A new node appended to `array`, or -1.
+fn array_slot(doc: &mut Document, array: i32) -> i32 {
+    if nkind(doc, array) != nk_seq() {
+        return -1
+    }
+    let v = fresh(doc)
+    let w = &mut doc.nodes[array]
+    push(w.kids, v)
+    return v
+}
+
+/// Appends null to `array` and returns the new item's id; -1 if `array` is not an array.
+pub fn array_push_null(doc: &mut Document, array: i32) -> i32 {
+    return array_slot(doc, array)
+}
+
+/// Appends a boolean to `array`; see `array_push_null`.
+pub fn array_push_bool(doc: &mut Document, array: i32, value: bool) -> i32 {
+    let v = array_slot(doc, array)
+    if v >= 0 {
+        let ok = set_bool(doc, v, value)
+    }
+    return v
+}
+
+/// Appends an integer to `array`; see `array_push_null`.
+pub fn array_push_i64(doc: &mut Document, array: i32, value: i64) -> i32 {
+    let v = array_slot(doc, array)
+    if v >= 0 {
+        let ok = set_i64(doc, v, value)
+    }
+    return v
+}
+
+/// Appends a float to `array`; see `array_push_null`.
+pub fn array_push_f64(doc: &mut Document, array: i32, value: f64) -> i32 {
+    let v = array_slot(doc, array)
+    if v >= 0 {
+        let ok = set_f64(doc, v, value)
+    }
+    return v
+}
+
+/// Appends a string to `array`; see `array_push_null`.
+pub fn array_push_str(doc: &mut Document, array: i32, value: &str) -> i32 {
+    let v = array_slot(doc, array)
+    if v >= 0 {
+        let ok = set_str(doc, v, value)
+    }
+    return v
+}
+
+/// Appends a new empty array to `array` and returns its id; see `array_push_null`.
+pub fn array_push_array(doc: &mut Document, array: i32) -> i32 {
+    let v = array_slot(doc, array)
+    if v >= 0 {
+        let ok = set_array(doc, v)
+    }
+    return v
+}
+
+/// Appends a new empty mapping to `array` and returns its id; see `array_push_null`.
+pub fn array_push_map(doc: &mut Document, array: i32) -> i32 {
+    let v = array_slot(doc, array)
+    if v >= 0 {
+        let ok = set_map(doc, v)
+    }
+    return v
+}
+
+/// Appends the existing node `node` to `array`, sharing it (see `map_set_node`). Returns `node`, or -1 if `array` is not an array, `node` names no node, or the item would make a cycle.
+pub fn array_push_node(doc: &mut Document, array: i32, node: i32) -> i32 {
+    if nkind(doc, array) != nk_seq() || !valid_id(doc, node) || reaches(doc, node, array) {
+        return -1
+    }
+    let w = &mut doc.nodes[array]
+    push(w.kids, node)
+    return node
+}
+
+/// Removes item `i` of `array`, moving later items down. False if `i` is out of range or `array` is not an array.
+pub fn array_remove(doc: &mut Document, array: i32, i: i32) -> bool {
+    let n = array_len(doc, array)
+    if i < 0 || i >= n {
+        return false
+    }
+    let w = &mut doc.nodes[array]
+    var kids: [i32] = seq_new()
+    for j in 0..n {
+        if j != i {
+            push(kids, w.kids[j])
+        }
+    }
+    w.kids = kids
+    return true
+}
+
+/// Gives node `id` the explicit tag `tag`: a full tag (`tag:example.com,2024:point`), a local tag (`!point`), or a YAML tag as `!!name` (`!!binary`, `!!set`). An empty `tag` removes the tag. A core tag (`!!str`, `!!int`, `!!float`, `!!bool`, `!!null`, `!!seq`, `!!map`) or `!` is recorded but changes nothing: `emit` writes the value in its kind's own form. False if `id` names no node or `tag` does not start with `!` or name a URI.
+pub fn set_tag(doc: &mut Document, id: i32, tag: &str) -> bool {
+    if !valid_id(doc, id) {
+        return false
+    }
+    let t = std::bytes_from_str(tag)
+    if len(t) == 0 {
+        doc.nodes[id].flags = doc.nodes[id].flags & (255 - fl_tag() - fl_core_tag())
+        return true
+    }
+    var full: bytes = seq_new()
+    if std::bytes_starts_with_str(&t, "!!") {
+        std::append_str(&mut full, "tag:yaml.org,2002:")
+        std::append_byte_slice(&mut full, t[2:len(t)])
+    } else {
+        std::append_byte_slice(&mut full, &t)
+    }
+    if full[0] != '!' && std::bytes_find_str(&full, ":", 0) < 1 {
+        return false
+    }
+    let chk = check_text(&full, true)
+    if chk.at >= 0 {
+        return false
+    }
+    for c in &full {
+        if *c <= 32 {
+            return false
+        }
+    }
+    let at = len(doc.text)
+    std::append_byte_slice(&mut doc.text, &full)
+    let tg = core_tag(&full)
+    var f = fl_tag()
+    if tg != 0 && tg != tg_binary() && tg != tg_merge() {
+        f = f | fl_core_tag()
+    }
+    let w = &mut doc.nodes[id]
+    w.tag = at
+    w.tag_len = len(full)
+    w.flags = (w.flags & (255 - fl_tag() - fl_core_tag())) | f
+    return true
+}

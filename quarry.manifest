@@ -1,0 +1,13 @@
+name:travertine
+version:0.1.0
+description:A YAML 1.2.2 parser and emitter: every document of a stream in one arena (aliases share nodes), core, JSON and failsafe schemas, merge keys, typed errors with libyaml-style messages, JSON output, a builder, and an emitter whose output reads back equal.
+license:MIT OR Apache-2.0
+category:serialization
+keyword:yaml
+keyword:parser
+keyword:emitter
+keyword:serializer
+keyword:config
+keyword:configuration
+keyword:json
+keyword:yaml-1.2

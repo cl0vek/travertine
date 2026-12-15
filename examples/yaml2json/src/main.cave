@@ -1,0 +1,102 @@
+// yaml2json: convert YAML to JSON.
+//
+//     yaml2json [-pretty] [-merge] [FILE]
+//
+// Reads FILE (standard input when it is missing or `-`) and writes each
+// document of the stream as JSON: one line per document, or indented with
+// `-pretty`. `-merge` applies merge keys (`<<`). Aliases are expanded; a
+// document that would expand to more than ten million nodes is refused.
+//
+// Exit status: 0 on success, 1 when the input cannot be read, is not valid
+// YAML (the message gives the line and column) or cannot be expanded, and 2
+// for a usage error.
+
+fn fail(name: &bytes, detail: &bytes) -> i32 {
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "yaml2json: ")
+    std::append_bytes(&mut msg, name)
+    std::append_str(&mut msg, ": ")
+    std::append_bytes(&mut msg, detail)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return 1
+}
+
+fn main() -> i32 {
+    var pretty = false
+    var opts = travertine::parse_options()
+    var file: bytes = seq_new()
+    var have_file = false
+    for i in 1..args::count() {
+        var a: bytes = seq_new()
+        let got = args::get(i, &mut a)
+        if std::bytes_eq_str(&a, "-pretty") {
+            pretty = true
+        } else {
+            if std::bytes_eq_str(&a, "-merge") {
+                opts.merge_keys = true
+            } else {
+                if have_file || (len(a) > 1 && a[0] == '-') {
+                    let w = fs::write_str(2, "usage: yaml2json [-pretty] [-merge] [FILE]\n")
+                    return 2
+                }
+                file = a
+                have_file = true
+            }
+        }
+    }
+    var text: bytes = seq_new()
+    if !have_file || std::bytes_eq_str(&file, "-") {
+        file = std::bytes_from_str("<stdin>")
+        match fs::read_stdin(&mut text) {
+            Ok(n) => { }
+            Err(e) => {
+                let d = std::bytes_from_str("cannot read standard input")
+                return fail(&file, &d)
+            }
+        }
+    } else {
+        match fs::read_all_bytes(&file) {
+            Ok(data) => { text = data }
+            Err(e) => {
+                let d = std::bytes_from_str("cannot read the file")
+                return fail(&file, &d)
+            }
+        }
+    }
+    match travertine::parse_with(&text, &opts) {
+        Ok(doc) => {
+            var out: bytes = seq_new()
+            for i in 0..travertine::document_count(&doc) {
+                let root = travertine::document_root(&doc, i)
+                var ok = true
+                if pretty {
+                    match travertine::to_json_pretty(&doc, root, 2, &mut out) {
+                        Ok(x) => { }
+                        Err(e) => { ok = false }
+                    }
+                } else {
+                    match travertine::to_json(&doc, root, &mut out) {
+                        Ok(x) => { }
+                        Err(e) => { ok = false }
+                    }
+                }
+                if !ok {
+                    var d: bytes = seq_new()
+                    std::append_str(&mut d, "document ")
+                    std::append_i64_decimal(&mut d, (i + 1) as i64)
+                    std::append_str(&mut d, " is too large or too deep once its aliases are expanded")
+                    return fail(&file, &d)
+                }
+                push(out, '\n')
+            }
+            let w = fs::write_all(1, &out)
+            return 0
+        }
+        Err(e) => {
+            var d: bytes = seq_new()
+            travertine::append_error(&mut d, e)
+            return fail(&file, &d)
+        }
+    }
+}

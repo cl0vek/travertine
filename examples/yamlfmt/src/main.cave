@@ -1,0 +1,121 @@
+// yamlfmt: rewrite YAML in a normal form.
+//
+//     yamlfmt [-flow] [-indent N] [-flat] [-merge] [-check] FILE
+//
+// Parses FILE and writes it back: block style (or flow style with `-flow`),
+// N spaces per level (default 2), sequences indented under their keys unless
+// `-flat`, strings quoted only where needed, multi-line strings as literal
+// blocks, and shared nodes as anchors and aliases. Comments are not kept.
+// `-merge` applies merge keys first. With `-check`, nothing is written: the
+// exit status says whether the file is already in that form.
+//
+// Exit status: 0 on success (with `-check`: already formatted), 1 when the
+// file cannot be read or is not valid YAML, or with `-check` when it would
+// change, and 2 for a usage error.
+
+use std::Option
+
+fn usage() -> i32 {
+    let w = fs::write_str(2, "usage: yamlfmt [-flow] [-indent N] [-flat] [-merge] [-check] FILE\n")
+    return 2
+}
+
+fn main() -> i32 {
+    var eo = travertine::emit_options()
+    var po = travertine::parse_options()
+    var check = false
+    var file: bytes = seq_new()
+    var have_file = false
+    var i = 1
+    while i < args::count() {
+        var a: bytes = seq_new()
+        let got = args::get(i, &mut a)
+        if std::bytes_eq_str(&a, "-flow") {
+            eo.flow = true
+        } else {
+            if std::bytes_eq_str(&a, "-flat") {
+                eo.indent_sequences = false
+            } else {
+                if std::bytes_eq_str(&a, "-merge") {
+                    po.merge_keys = true
+                } else {
+                    if std::bytes_eq_str(&a, "-check") {
+                        check = true
+                    } else {
+                        if std::bytes_eq_str(&a, "-indent") && i + 1 < args::count() {
+                            var n: bytes = seq_new()
+                            let g = args::get(i + 1, &mut n)
+                            match std::parse_nonnegative_i64(&n) {
+                                Some(v) => {
+                                    if v < 2 || v > 9 {
+                                        return usage()
+                                    }
+                                    eo.indent = v as i32
+                                }
+                                None => { return usage() }
+                            }
+                            i += 1
+                        } else {
+                            if have_file || (len(a) > 0 && a[0] == '-') {
+                                return usage()
+                            }
+                            file = a
+                            have_file = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if !have_file {
+        return usage()
+    }
+    match fs::read_all_bytes(&file) {
+        Ok(text) => {
+            match travertine::parse_with(&text, &po) {
+                Ok(doc) => {
+                    var out: bytes = seq_new()
+                    match travertine::emit_with(&doc, &eo, &mut out) {
+                        Ok(x) => { }
+                        Err(e) => {
+                            let w = fs::write_str(2, "yamlfmt: the document is nested too deeply to write\n")
+                            return 1
+                        }
+                    }
+                    if check {
+                        if std::bytes_eq(&out, &text) {
+                            return 0
+                        }
+                        var msg: bytes = seq_new()
+                        std::append_str(&mut msg, "yamlfmt: ")
+                        std::append_bytes(&mut msg, &file)
+                        std::append_str(&mut msg, ": not formatted\n")
+                        let w = fs::write_all(2, &msg)
+                        return 1
+                    }
+                    let w = fs::write_all(1, &out)
+                    return 0
+                }
+                Err(e) => {
+                    var msg: bytes = seq_new()
+                    std::append_str(&mut msg, "yamlfmt: ")
+                    std::append_bytes(&mut msg, &file)
+                    std::append_str(&mut msg, ": ")
+                    travertine::append_error(&mut msg, e)
+                    push(msg, '\n')
+                    let w = fs::write_all(2, &msg)
+                    return 1
+                }
+            }
+        }
+        Err(e) => {
+            var msg: bytes = seq_new()
+            std::append_str(&mut msg, "yamlfmt: ")
+            std::append_bytes(&mut msg, &file)
+            std::append_str(&mut msg, ": cannot read the file\n")
+            let w = fs::write_all(2, &msg)
+            return 1
+        }
+    }
+}

@@ -1,0 +1,109 @@
+// yamlget: read values from a YAML file.
+//
+//     yamlget [-merge] FILE PATH
+//
+// PATH is a dotted path such as `spec.template.spec.containers.0.image` (a
+// number indexes a sequence; an empty PATH, `""`, names the whole document).
+// The path is looked up in every document of the stream, and each value
+// found is printed: a string as its text, another scalar as written, and a
+// collection as a YAML document of its own. `-merge` applies merge keys (`<<`).
+//
+// Exit status: 0 when at least one document has the path, 1 when none has
+// it or the file cannot be read or is not valid YAML, and 2 for a usage error.
+
+use travertine::Kind
+
+fn is_collection(k: Kind) -> bool {
+    match k {
+        Array => { return true }
+        Map => { return true }
+        _ => { return false }
+    }
+}
+
+fn complain(file: &bytes, detail: &bytes) -> i32 {
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "yamlget: ")
+    std::append_bytes(&mut msg, file)
+    std::append_str(&mut msg, ": ")
+    std::append_bytes(&mut msg, detail)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return 1
+}
+
+fn main() -> i32 {
+    var opts = travertine::parse_options()
+    var first = 1
+    if args::count() == 4 {
+        var flag: bytes = seq_new()
+        let g = args::get(1, &mut flag)
+        if !std::bytes_eq_str(&flag, "-merge") {
+            let w = fs::write_str(2, "usage: yamlget [-merge] FILE PATH\n")
+            return 2
+        }
+        opts.merge_keys = true
+        first = 2
+    } else {
+        if args::count() != 3 {
+            let w = fs::write_str(2, "usage: yamlget [-merge] FILE PATH\n")
+            return 2
+        }
+    }
+    var file: bytes = seq_new()
+    let gf = args::get(first, &mut file)
+    var path: bytes = seq_new()
+    let gp = args::get(first + 1, &mut path)
+    match fs::read_all_bytes(&file) {
+        Ok(text) => {
+            match travertine::parse_with(&text, &opts) {
+                Ok(doc) => {
+                    var out: bytes = seq_new()
+                    var found = 0
+                    match std::try_to_str(std::clone_bytes(&path)) {
+                        Ok(p) => {
+                            let eo = travertine::emit_options()
+                            for d in 0..travertine::document_count(&doc) {
+                                let id = travertine::get_path_from(&doc, travertine::document_root(&doc, d), &p)
+                                if id < 0 {
+                                    continue
+                                }
+                                found += 1
+                                if is_collection(travertine::kind(&doc, id)) {
+                                    if found > 1 {
+                                        std::append_str(&mut out, "---\n")
+                                    }
+                                    match travertine::emit_node(&doc, id, &eo, &mut out) {
+                                        Ok(x) => { }
+                                        Err(e) => { std::append_str(&mut out, "(too deep to print)\n") }
+                                    }
+                                } else {
+                                    let ok = travertine::scalar_text(&doc, id, &mut out)
+                                    push(out, '\n')
+                                }
+                            }
+                        }
+                        Err(raw) => { }
+                    }
+                    if found == 0 {
+                        var d: bytes = seq_new()
+                        std::append_str(&mut d, "no document has ")
+                        std::append_bytes(&mut d, &path)
+                        return complain(&file, &d)
+                    }
+                    let w = fs::write_all(1, &out)
+                    return 0
+                }
+                Err(e) => {
+                    var d: bytes = seq_new()
+                    travertine::append_error(&mut d, e)
+                    return complain(&file, &d)
+                }
+            }
+        }
+        Err(e) => {
+            let d = std::bytes_from_str("cannot read the file")
+            return complain(&file, &d)
+        }
+    }
+}

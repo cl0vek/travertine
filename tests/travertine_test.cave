@@ -1,0 +1,4047 @@
+// Tests for Travertine. Run from the package directory:
+//
+//     cave test tests/travertine_test.cave --dep travertine=src
+//
+// The first part tests each feature by hand: scalar resolution under the
+// three schemas, every escape, block scalars, collections, documents and
+// directives, anchors and aliases, tags, merge keys, errors with their
+// positions, limits, the readers, JSON output, equality, the builder and the
+// emitter. A property test builds random documents, emits them in several
+// styles and checks that they read back equal; another truncates and
+// corrupts inputs at every offset and checks that nothing traps.
+//
+// The second part (generated, see the comment above it) holds the cases of
+// the yaml-test-suite (https://github.com/yaml/yaml-test-suite) as carried
+// in tree-sitter-yaml's corpus: each valid case must produce exactly the
+// reference event stream and survive an emit/parse round trip; each invalid
+// case must be rejected.
+
+use std::Option
+use std::Result
+use travertine::Document
+use travertine::ParseOptions
+use travertine::EmitOptions
+use travertine::Kind
+use travertine::Schema
+use travertine::Duplicates
+use travertine::Style
+use travertine::WalkError
+use travertine::ErrorKind
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn show(label: &str, got: &[u8], want: &str) {
+    var m: bytes = seq_new()
+    std::append_str(&mut m, label)
+    std::append_str(&mut m, "\n  got:  ")
+    std::append_byte_slice(&mut m, got)
+    std::append_str(&mut m, "\n  want: ")
+    std::append_str(&mut m, want)
+    print(&m)
+}
+
+// The documents of `text` as compact JSON, one per line, or "ERR:Kind".
+fn json_with(text: &str, o: &ParseOptions) -> bytes {
+    let b = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match travertine::parse_with(&b, o) {
+        Ok(doc) => {
+            for i in 0..travertine::document_count(&doc) {
+                if i > 0 {
+                    push(out, '\n')
+                }
+                match travertine::to_json(&doc, travertine::document_root(&doc, i), &mut out) {
+                    Ok(x) => { }
+                    Err(e) => { std::append_str(&mut out, "WALK-ERROR") }
+                }
+            }
+        }
+        Err(e) => {
+            std::append_str(&mut out, "ERR:")
+            let n = travertine::error_kind_name(e.kind)
+            std::append_str(&mut out, &n)
+        }
+    }
+    return out
+}
+
+fn jo(text: &str, o: &ParseOptions, want: &str) -> bool {
+    let got = json_with(text, o)
+    if std::bytes_eq_str(&got, want) {
+        return true
+    }
+    show(text, &got, want)
+    return false
+}
+
+// `text` parses (default options) to the JSON `want`.
+fn jx(text: &str, want: &str) -> bool {
+    let o = travertine::parse_options()
+    return jo(text, &o, want)
+}
+
+fn schema_opts(s: Schema) -> ParseOptions {
+    var o = travertine::parse_options()
+    o.schema = s
+    return o
+}
+
+// `text` is rejected with error kind `kind` at `line`, `column` (0: not checked).
+fn err(text: &str, kind: &str, line: i32, column: i32) -> bool {
+    let b = std::bytes_from_str(text)
+    match travertine::parse(&b) {
+        Ok(doc) => {
+            let a = std::bytes_from_str("accepted")
+            show(text, &a, kind)
+            return false
+        }
+        Err(e) => {
+            let n = travertine::error_kind_name(e.kind)
+            var got: bytes = seq_new()
+            std::append_str(&mut got, &n)
+            if line > 0 {
+                std::append_str(&mut got, "@")
+                std::append_i64_decimal(&mut got, e.line as i64)
+                std::append_str(&mut got, ":")
+                std::append_i64_decimal(&mut got, e.column as i64)
+            }
+            var want: bytes = seq_new()
+            std::append_str(&mut want, kind)
+            if line > 0 {
+                std::append_str(&mut want, "@")
+                std::append_i64_decimal(&mut want, line as i64)
+                std::append_str(&mut want, ":")
+                std::append_i64_decimal(&mut want, column as i64)
+            }
+            if std::bytes_eq(&got, &want) {
+                return true
+            }
+            print(text)
+            print(&got)
+            print(&want)
+            return false
+        }
+    }
+}
+
+// The full error message for `text`.
+fn msg_is(text: &str, want: &str) -> bool {
+    let b = std::bytes_from_str(text)
+    match travertine::parse(&b) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            var m: bytes = seq_new()
+            travertine::append_error(&mut m, e)
+            if std::bytes_eq_str(&m, want) {
+                return true
+            }
+            show(text, &m, want)
+            return false
+        }
+    }
+}
+
+fn events_is(text: &str, want: &str) -> bool {
+    let b = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    match travertine::append_events(&b, &mut out) {
+        Ok(x) => { }
+        Err(e) => { std::append_str(&mut out, "ERROR") }
+    }
+    if std::bytes_eq_str(&out, want) {
+        return true
+    }
+    show(text, &out, want)
+    return false
+}
+
+fn pdoc(text: &str) -> Document {
+    let b = std::bytes_from_str(text)
+    match travertine::parse(&b) {
+        Ok(doc) => { return doc }
+        Err(e) => {
+            var m: bytes = seq_new()
+            travertine::append_error(&mut m, e)
+            print(&m)
+            return travertine::new_document()
+        }
+    }
+}
+
+// Emits `doc` with `o`, parses the result and compares.
+fn rt_doc(doc: &Document, o: &EmitOptions, po: &ParseOptions) -> bool {
+    var out: bytes = seq_new()
+    match travertine::emit_with(doc, o, &mut out) {
+        Ok(x) => { }
+        Err(e) => {
+            print("emit failed")
+            return false
+        }
+    }
+    match travertine::parse_with(&out, po) {
+        Ok(again) => {
+            if travertine::equal_documents(doc, &again) {
+                return true
+            }
+            print("round trip differs:")
+            print(&out)
+            return false
+        }
+        Err(e) => {
+            var m: bytes = seq_new()
+            travertine::append_error(&mut m, e)
+            print("round trip does not parse:")
+            print(&m)
+            print(&out)
+            return false
+        }
+    }
+}
+
+// Every emit style reads back equal.
+fn rt_all(doc: &Document, po: &ParseOptions) -> bool {
+    var o = travertine::emit_options()
+    if !rt_doc(doc, &o, po) {
+        return false
+    }
+    o.flow = true
+    if !rt_doc(doc, &o, po) {
+        return false
+    }
+    o.flow = false
+    o.indent = 4
+    o.indent_sequences = false
+    o.explicit_start = true
+    o.literal_strings = false
+    return rt_doc(doc, &o, po)
+}
+
+fn rt(text: &str) -> bool {
+    let b = std::bytes_from_str(text)
+    var po = travertine::parse_options()
+    po.duplicate_keys = Duplicates::KeepAll
+    match travertine::parse_with(&b, &po) {
+        Ok(doc) => { return rt_all(&doc, &po) }
+        Err(e) => {
+            print("does not parse:")
+            print(text)
+            return false
+        }
+    }
+}
+
+// `text` parses and emits (default options) exactly as `want`.
+fn emits(text: &str, want: &str) -> bool {
+    let doc = pdoc(text)
+    var out: bytes = seq_new()
+    match travertine::emit(&doc, &mut out) {
+        Ok(x) => { }
+        Err(e) => { std::append_str(&mut out, "EMIT-ERROR") }
+    }
+    if std::bytes_eq_str(&out, want) {
+        return true
+    }
+    show(text, &out, want)
+    return false
+}
+
+fn emits_doc(doc: &Document, want: &str) -> bool {
+    var out: bytes = seq_new()
+    match travertine::emit(doc, &mut out) {
+        Ok(x) => { }
+        Err(e) => { std::append_str(&mut out, "EMIT-ERROR") }
+    }
+    if std::bytes_eq_str(&out, want) {
+        return true
+    }
+    show("(built)", &out, want)
+    return false
+}
+
+fn emits_with(text: &str, o: &EmitOptions, want: &str) -> bool {
+    let doc = pdoc(text)
+    var out: bytes = seq_new()
+    match travertine::emit_with(&doc, o, &mut out) {
+        Ok(x) => { }
+        Err(e) => { std::append_str(&mut out, "EMIT-ERROR") }
+    }
+    if std::bytes_eq_str(&out, want) {
+        return true
+    }
+    show(text, &out, want)
+    return false
+}
+
+// Parses every prefix of `b`, and `b` with each byte replaced by each of a
+// few troublesome bytes; returns how many inputs were tried. Nothing may trap.
+fn torture(b: &[u8]) -> i32 {
+    var tried = 0
+    let n = len(b)
+    for cut in 0..n + 1 {
+        var t: bytes = seq_new()
+        std::append_byte_slice(&mut t, b[0:cut])
+        match travertine::parse(&t) {
+            Ok(doc) => {
+                var out: bytes = seq_new()
+                match travertine::emit(&doc, &mut out) {
+                    Ok(x) => { }
+                    Err(e) => { }
+                }
+            }
+            Err(e) => { }
+        }
+        tried += 1
+    }
+    let subst = "\n:-?[]{},#&*!|>'\"% \t\\"
+    let sb = std::bytes_from_str(&subst)
+    for i in 0..n {
+        for j in 0..len(sb) {
+            var t: bytes = seq_new()
+            std::append_byte_slice(&mut t, b)
+            t[i] = sb[j]
+            match travertine::parse(&t) {
+                Ok(doc) => {
+                    var out: bytes = seq_new()
+                    match travertine::emit(&doc, &mut out) {
+                        Ok(x) => { }
+                        Err(e) => { }
+                    }
+                    var js: bytes = seq_new()
+                    match travertine::to_json(&doc, 0, &mut js) {
+                        Ok(x) => { }
+                        Err(e) => { }
+                    }
+                }
+                Err(e) => { }
+            }
+            tried += 1
+        }
+    }
+    return tried
+}
+
+fn pdoc_bytes(b: &[u8]) -> Document {
+    match travertine::parse(b) {
+        Ok(doc) => { return doc }
+        Err(e) => { return travertine::new_document() }
+    }
+}
+
+// The id of `path` in a parsed text.
+fn at_path(doc: &Document, path: &str) -> i32 {
+    return travertine::get_path(doc, path)
+}
+
+// ---------------------------------------------------------------------------
+// Core schema scalars
+// ---------------------------------------------------------------------------
+
+fn test_null_forms() -> bool {
+    return jx("[null, Null, NULL, ~, ]", "[null,null,null,null]") && jx("a:\nb: ~", "{\"a\":null,\"b\":null}")
+}
+
+fn test_null_lookalikes_are_strings() -> bool {
+    return jx("[nULL, nil, None, none, '~', \"null\"]", "[\"nULL\",\"nil\",\"None\",\"none\",\"~\",\"null\"]")
+}
+
+fn test_bool_forms() -> bool {
+    return jx("[true, True, TRUE, false, False, FALSE]", "[true,true,true,false,false,false]")
+}
+
+fn test_yes_no_on_off_are_strings() -> bool {
+    return jx("[yes, no, on, off, y, n, Yes, NO, On, OFF]", "[\"yes\",\"no\",\"on\",\"off\",\"y\",\"n\",\"Yes\",\"NO\",\"On\",\"OFF\"]")
+}
+
+fn test_bool_lookalikes_are_strings() -> bool {
+    return jx("[tRUE, truee, 'true', \"false\"]", "[\"tRUE\",\"truee\",\"true\",\"false\"]")
+}
+
+fn test_decimal_ints() -> bool {
+    return jx("[0, 7, -7, +7, 007, -0, 1234567890]", "[0,7,-7,7,7,0,1234567890]")
+}
+
+fn test_octal_and_hex_ints() -> bool {
+    return jx("[0o17, 0o0, 0x1F, 0xff, 0xDEADbeef]", "[15,0,31,255,3735928559]")
+}
+
+fn test_int_limits() -> bool {
+    return jx("[9223372036854775807, -9223372036854775808, 0x7fffffffffffffff]", "[9223372036854775807,-9223372036854775808,9223372036854775807]")
+}
+
+fn test_big_int_keeps_digits() -> bool {
+    let doc = pdoc("a: 123456789012345678901234567890\nb: -9223372036854775809")
+    let a = at_path(&doc, "a")
+    var ok = true
+    match travertine::kind(&doc, a) {
+        Integer => { }
+        _ => { ok = false }
+    }
+    match travertine::as_i64(&doc, a) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match travertine::as_f64(&doc, a) {
+        Some(v) => { ok = ok && v > 1.2e29 && v < 1.3e29 }
+        None => { ok = false }
+    }
+    return ok && jx("a: 123456789012345678901234567890\nb: -9223372036854775809", "{\"a\":123456789012345678901234567890,\"b\":-9223372036854775809}")
+}
+
+fn test_big_hex_becomes_float_in_json() -> bool {
+    return jx("0x10000000000000000", "18446744073709552000.0")
+}
+
+fn test_int_lookalikes_are_strings() -> bool {
+    return jx("[0x, 0o, 0o8, 0xg, 1_000, 0b101, 1:20, 12e, --1, +-1, 0X1F, 0O17]",
+        "[\"0x\",\"0o\",\"0o8\",\"0xg\",\"1_000\",\"0b101\",\"1:20\",\"12e\",\"--1\",\"+-1\",\"0X1F\",\"0O17\"]")
+}
+
+fn test_floats() -> bool {
+    return jx("[1.5, -2.25, +3.0, .5, 1., -.5, 1e3, 1E-2, 6.02e+23, 0.1]", "[1.5,-2.25,3.0,0.5,1.0,-0.5,1e3,1E-2,6.02e+23,0.1]")
+}
+
+fn test_float_special_values() -> bool {
+    return jx("[.inf, .Inf, .INF, +.inf, -.inf, -.Inf, .nan, .NaN, .NAN]",
+        "[\".inf\",\".inf\",\".inf\",\".inf\",\"-.inf\",\"-.inf\",\".nan\",\".nan\",\".nan\"]")
+}
+
+fn test_float_lookalikes_are_strings() -> bool {
+    return jx("[., +., 1.2.3, .e1, 1e, inf, nan, -.nan, .iNf, 1.0e, e5]",
+        "[\".\",\"+.\",\"1.2.3\",\".e1\",\"1e\",\"inf\",\"nan\",\"-.nan\",\".iNf\",\"1.0e\",\"e5\"]")
+}
+
+fn test_float_overflow_is_infinite() -> bool {
+    return jx("[1e400, -1e400, 1e-400]", "[\".inf\",\"-.inf\",1e-400]") && eqt("1e-400", "0.0")
+}
+
+fn test_dates_are_strings() -> bool {
+    return jx("[2001-12-14, 2001-12-14t21:59:43.10-05:00]", "[\"2001-12-14\",\"2001-12-14t21:59:43.10-05:00\"]")
+}
+
+fn test_quoted_numbers_are_strings() -> bool {
+    return jx("['1', \"2.5\", '0x10', \"\"]", "[\"1\",\"2.5\",\"0x10\",\"\"]")
+}
+
+fn test_block_scalar_numbers_are_strings() -> bool {
+    return jx("a: |-\n  12\nb: >-\n  true", "{\"a\":\"12\",\"b\":\"true\"}")
+}
+
+fn test_as_f64_converts_integers() -> bool {
+    let doc = pdoc("[3, 2.5, x]")
+    var ok = true
+    match travertine::as_f64(&doc, travertine::array_at(&doc, 0, 0)) {
+        Some(v) => { ok = ok && v == 3.0 }
+        None => { ok = false }
+    }
+    match travertine::as_f64(&doc, travertine::array_at(&doc, 0, 2)) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match travertine::as_i64(&doc, travertine::array_at(&doc, 0, 1)) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    return ok
+}
+
+fn test_as_bool_and_is_null() -> bool {
+    let doc = pdoc("a: true\nb: ~\nc: yes")
+    var ok = travertine::is_null(&doc, at_path(&doc, "b")) && !travertine::is_null(&doc, at_path(&doc, "a"))
+    match travertine::as_bool(&doc, at_path(&doc, "a")) {
+        Some(v) => { ok = ok && v }
+        None => { ok = false }
+    }
+    match travertine::as_bool(&doc, at_path(&doc, "c")) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    return ok && travertine::string_eq(&doc, at_path(&doc, "c"), "yes")
+}
+
+// ---------------------------------------------------------------------------
+// JSON and failsafe schemas
+// ---------------------------------------------------------------------------
+
+fn test_json_schema_numbers() -> bool {
+    let o = schema_opts(Schema::Json)
+    return jo("[0, -1, 1.5, 1e3, -0.5E-2]", &o, "[0,-1,1.5,1e3,-0.5E-2]")
+}
+
+fn test_json_schema_rejects_core_only_forms() -> bool {
+    let o = schema_opts(Schema::Json)
+    return jo("[0x1F, 0o7, +1, .5, 1., 007, .inf, .nan, True, NULL, ~]", &o,
+        "[\"0x1F\",\"0o7\",\"+1\",\".5\",\"1.\",\"007\",\".inf\",\".nan\",\"True\",\"NULL\",\"~\"]")
+}
+
+fn test_json_schema_literals() -> bool {
+    let o = schema_opts(Schema::Json)
+    return jo("[null, true, false]", &o, "[null,true,false]")
+}
+
+fn test_json_schema_empty_value_is_string() -> bool {
+    let o = schema_opts(Schema::Json)
+    return jo("a:", &o, "{\"a\":\"\"}")
+}
+
+fn test_failsafe_schema_all_strings() -> bool {
+    let o = schema_opts(Schema::Failsafe)
+    return jo("[null, true, 1, 1.5, ~, .inf]", &o, "[\"null\",\"true\",\"1\",\"1.5\",\"~\",\".inf\"]")
+}
+
+fn test_failsafe_schema_honours_tags() -> bool {
+    let o = schema_opts(Schema::Failsafe)
+    return jo("[!!int 1, !!bool true, !!null '', !!float 2]", &o, "[1,true,null,2.0]")
+}
+
+// ---------------------------------------------------------------------------
+// Quoted scalars
+// ---------------------------------------------------------------------------
+
+fn test_double_quoted_escapes() -> bool {
+    return jx("\"\\0\\a\\b\\t\\n\\v\\f\\r\\e\\ \\\"\\/\\\\\"", "\"\\u0000\\u0007\\u0008\\t\\n\\u000B\\u000C\\r\\u001B \\\"/\\\\\"")
+}
+
+fn test_double_quoted_unicode_escapes() -> bool {
+    return jx("\"\\x41\\u00e9\\U0001F600\\N\\_\\L\\P\"", "\"Aé😀\xc2\x85\xc2\xa0\xe2\x80\xa8\xe2\x80\xa9\"")
+}
+
+fn test_double_quoted_bad_escape() -> bool {
+    return err("\"a\\qb\"", "InvalidEscape", 1, 4)
+}
+
+fn test_double_quoted_short_hex_escape() -> bool {
+    return err("\"\\x4\"", "InvalidEscape", 0, 0) && err("\"\\u00g1\"", "InvalidEscape", 0, 0)
+}
+
+fn test_double_quoted_surrogate_escape() -> bool {
+    return err("\"\\uD800\"", "InvalidEscape", 0, 0) && err("\"\\U00110000\"", "InvalidEscape", 0, 0)
+}
+
+fn test_double_quoted_folding() -> bool {
+    return jx("\"a\n  b\n\n  c\"", "\"a b\\nc\"")
+}
+
+fn test_double_quoted_escaped_line_break() -> bool {
+    return jx("\"a\\\n   b\"", "\"ab\"") && jx("\"a \\\n b\"", "\"a b\"")
+}
+
+fn test_double_quoted_trailing_spaces_trimmed() -> bool {
+    return jx("\"a   \n   b\"", "\"a b\"")
+}
+
+fn test_double_quoted_escaped_space_kept() -> bool {
+    return jx("\"a\\ \n b\"", "\"a  b\"")
+}
+
+fn test_single_quoted() -> bool {
+    return jx("'it''s \\n here'", "\"it's \\\\n here\"")
+}
+
+fn test_single_quoted_folding() -> bool {
+    return jx("'a\n b\n\n c'", "\"a b\\nc\"")
+}
+
+fn test_unterminated_double_quote() -> bool {
+    return err("a: \"abc", "UnterminatedString", 0, 0)
+}
+
+fn test_unterminated_single_quote() -> bool {
+    // The next line is not indented, so the scalar cannot continue there.
+    return err("a: 'abc\nb: c", "InvalidIndentation", 2, 1) && err("a: 'abc\n  b: c", "UnterminatedString", 0, 0)
+}
+
+fn test_document_marker_inside_quotes() -> bool {
+    return err("\"a\n---\nb\"", "UnexpectedDocumentMarker", 0, 0)
+}
+
+fn test_quoted_key() -> bool {
+    return jx("\"a b\": 1\n'c:d': 2", "{\"a b\":1,\"c:d\":2}")
+}
+
+// ---------------------------------------------------------------------------
+// Plain scalars
+// ---------------------------------------------------------------------------
+
+fn test_plain_multi_line() -> bool {
+    return jx("a: one\n  two\n\n  three", "{\"a\":\"one two\\nthree\"}")
+}
+
+fn test_plain_with_indicators_inside() -> bool {
+    return jx("[a:b, c#d, -e, ?f, :g]", "[\"a:b\",\"c#d\",\"-e\",\"?f\",\":g\"]")
+}
+
+fn test_plain_comment_ends_scalar() -> bool {
+    return jx("a: b # c\nd: e#f", "{\"a\":\"b\",\"d\":\"e#f\"}")
+}
+
+fn test_plain_url_value() -> bool {
+    return jx("url: http://example.com:8080/x?y=1", "{\"url\":\"http://example.com:8080/x?y=1\"}")
+}
+
+fn test_plain_unicode() -> bool {
+    return jx("名前: 値 ✓", "{\"名前\":\"値 ✓\"}")
+}
+
+fn test_plain_reserved_indicator() -> bool {
+    return err("a: @b", "UnexpectedCharacter", 1, 4) && err("a: `b", "UnexpectedCharacter", 1, 4)
+}
+
+// ---------------------------------------------------------------------------
+// Block scalars
+// ---------------------------------------------------------------------------
+
+fn test_literal_clip() -> bool {
+    return jx("a: |\n  x\n   y\n\nb: 1", "{\"a\":\"x\\n y\\n\",\"b\":1}")
+}
+
+fn test_literal_strip() -> bool {
+    return jx("a: |-\n  x\n\n\n", "{\"a\":\"x\"}")
+}
+
+fn test_literal_keep() -> bool {
+    return jx("a: |+\n  x\n\n\nb: 1", "{\"a\":\"x\\n\\n\\n\",\"b\":1}")
+}
+
+fn test_folded_clip() -> bool {
+    return jx(">\n  a\n  b\n\n  c\n", "\"a b\\nc\\n\"")
+}
+
+fn test_folded_more_indented_lines() -> bool {
+    return jx(">\n a\n   b\n c\n", "\"a\\n  b\\nc\\n\"")
+}
+
+fn test_folded_keep_and_strip() -> bool {
+    return jx("- >+\n  a\n\n- >-\n  b\n\n", "[\"a\\n\\n\",\"b\"]")
+}
+
+fn test_block_indentation_indicator() -> bool {
+    return jx("- |2\n    x\n   y\n- |1-\n  z", "[\"  x\\n y\\n\",\" z\"]")
+}
+
+fn test_block_indicator_order() -> bool {
+    return jx("- |-2\n   a\n- |2-\n   b", "[\" a\",\" b\"]")
+}
+
+fn test_block_scalar_zero_indicator() -> bool {
+    return err("|0\n a", "InvalidBlockScalar", 0, 0)
+}
+
+fn test_block_scalar_trailing_text() -> bool {
+    return err("a: |x\n b", "InvalidBlockScalar", 0, 0)
+}
+
+fn test_block_scalar_comment_header() -> bool {
+    return jx("a: | # note\n  text\n", "{\"a\":\"text\\n\"}")
+}
+
+fn test_block_scalar_leading_blank_too_deep() -> bool {
+    return err("a: |\n    \n  x\n", "InvalidIndentation", 0, 0)
+}
+
+fn test_block_scalar_empty() -> bool {
+    return jx("a: |\nb: >\n", "{\"a\":\"\",\"b\":\"\"}")
+}
+
+fn test_block_scalar_tabs_in_content() -> bool {
+    return jx("|\n  a\tb\n  \tc\n", "\"a\\tb\\n\\tc\\n\"")
+}
+
+// The spec's b-chomped-last is a line break or the end of the input: with no
+// final line break there is none to keep (libyaml and PyYAML agree).
+fn test_block_scalar_at_end_without_newline() -> bool {
+    return jx("|\n  ab", "\"ab\"") && jx("|+\n  ab", "\"ab\"") && jx("|-\n  ab", "\"ab\"") &&
+        jx("|\n  ab\n", "\"ab\\n\"") && jx("- >\n  a\n  b", "[\"a b\"]") && jx("|+\n  ab\n\n", "\"ab\\n\\n\"")
+}
+
+fn test_spec_8_6_empty_scalar_chomping() -> bool {
+    return jx("strip: >-\n\nclip: >\n\nkeep: |+\n\n", "{\"strip\":\"\",\"clip\":\"\",\"keep\":\"\\n\"}")
+}
+
+fn test_crlf_line_breaks() -> bool {
+    return jx("a: |\r\n  x\r\n  y\r\nb: [1,\r\n 2]\r\n", "{\"a\":\"x\\ny\\n\",\"b\":[1,2]}")
+}
+
+// ---------------------------------------------------------------------------
+// Collections
+// ---------------------------------------------------------------------------
+
+fn test_block_mapping() -> bool {
+    return jx("a: 1\nb:\n  c: 2\n  d: 3\ne: 4", "{\"a\":1,\"b\":{\"c\":2,\"d\":3},\"e\":4}")
+}
+
+fn test_block_sequence() -> bool {
+    return jx("- 1\n- - 2\n  - 3\n- 4", "[1,[2,3],4]")
+}
+
+fn test_same_indent_sequence() -> bool {
+    return jx("a:\n- 1\n- 2\nb: 3", "{\"a\":[1,2],\"b\":3}")
+}
+
+fn test_compact_mapping_in_sequence() -> bool {
+    return jx("- a: 1\n  b: 2\n- c: 3", "[{\"a\":1,\"b\":2},{\"c\":3}]")
+}
+
+fn test_compact_nested_sequences() -> bool {
+    return jx("- - - x\n    - y\n  - z", "[[[\"x\",\"y\"],\"z\"]]")
+}
+
+fn test_sequence_of_empty_entries() -> bool {
+    return jx("-\n- \n-", "[null,null,null]")
+}
+
+fn test_mapping_empty_values() -> bool {
+    return jx("a:\nb:\n", "{\"a\":null,\"b\":null}")
+}
+
+fn test_flow_sequence() -> bool {
+    return jx("[a, [b, c], {d: e}, []]", "[\"a\",[\"b\",\"c\"],{\"d\":\"e\"},[]]")
+}
+
+fn test_flow_mapping() -> bool {
+    return jx("{a: 1, b: [2], c: {}}", "{\"a\":1,\"b\":[2],\"c\":{}}")
+}
+
+fn test_flow_trailing_commas() -> bool {
+    return jx("[a, b, ]", "[\"a\",\"b\"]") && jx("{a: 1, }", "{\"a\":1}")
+}
+
+fn test_flow_double_comma_rejected() -> bool {
+    return err("[a, , b]", "ExpectedNodeContent", 1, 5)
+}
+
+fn test_flow_multi_line() -> bool {
+    return jx("a: [1,\n  2,\n  3]\nb: {x: 1,\n  y: 2}", "{\"a\":[1,2,3],\"b\":{\"x\":1,\"y\":2}}")
+}
+
+fn test_flow_single_pair_mappings() -> bool {
+    return jx("[a: 1, b: 2, c]", "[{\"a\":1},{\"b\":2},\"c\"]")
+}
+
+fn test_flow_single_pair_explicit() -> bool {
+    return jx("[? a : 1, ? b]", "[{\"a\":1},{\"b\":null}]")
+}
+
+fn test_flow_mapping_value_without_key() -> bool {
+    return jx("{: v}", "{\"null\":\"v\"}")
+}
+
+fn test_flow_mapping_key_without_value() -> bool {
+    return jx("{a, b: }", "{\"a\":null,\"b\":null}")
+}
+
+fn test_flow_json_like_adjacent_colon() -> bool {
+    return jx("{\"a\":1, \"b\":[2]}", "{\"a\":1,\"b\":[2]}")
+}
+
+fn test_flow_unterminated() -> bool {
+    return err("[a, b", "ExpectedFlowSequenceEnd", 0, 0) && err("{a: 1", "ExpectedFlowMappingEnd", 0, 0)
+}
+
+fn test_flow_mismatched_close() -> bool {
+    return err("[a}", "ExpectedFlowSequenceEnd", 1, 3)
+}
+
+fn test_flow_continuation_not_indented() -> bool {
+    return err("a: [b,\nc]", "InvalidIndentation", 0, 0)
+}
+
+fn test_explicit_keys() -> bool {
+    return jx("? a\n: 1\n? b\n? c\n: 3", "{\"a\":1,\"b\":null,\"c\":3}")
+}
+
+fn test_complex_key_sequence() -> bool {
+    return jx("? - a\n  - b\n: v", "{\"[\\\"a\\\",\\\"b\\\"]\":\"v\"}")
+}
+
+fn test_complex_key_flow() -> bool {
+    return jx("[a, b]: v\n{c: d}: w", "{\"[\\\"a\\\",\\\"b\\\"]\":\"v\",\"{\\\"c\\\":\\\"d\\\"}\":\"w\"}")
+}
+
+fn test_non_string_keys_in_json() -> bool {
+    return jx("1: a\ntrue: b\n~: c\n1.5: d", "{\"1\":\"a\",\"true\":\"b\",\"null\":\"c\",\"1.5\":\"d\"}")
+}
+
+fn test_find_key_complex() -> bool {
+    let doc = pdoc("? [a, b]\n: 1\n0x10: 2")
+    let k = pdoc("[a, b]")
+    let k2 = pdoc("16")
+    let v = travertine::find_key(&doc, 0, &k, 0)
+    let v2 = travertine::find_key(&doc, 0, &k2, 0)
+    return travertine::i64_or(&doc, v, "", 0) == 1 && travertine::i64_or(&doc, v2, "", 0) == 2 &&
+        travertine::find_key(&doc, 0, &k, 5) == -1
+}
+
+fn test_map_key_at_returns_nodes() -> bool {
+    let doc = pdoc("1: a\n[x]: b")
+    let k0 = travertine::map_key_at(&doc, 0, 0)
+    let k1 = travertine::map_key_at(&doc, 0, 1)
+    var ok = travertine::i64_or(&doc, k0, "", 0) == 1 && travertine::array_len(&doc, k1) == 1
+    return ok && travertine::map_key_at(&doc, 0, 2) == -1 && travertine::map_value_at(&doc, 0, -1) == -1
+}
+
+fn test_long_implicit_key_rejected() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..1100 {
+        push(t, 'k')
+    }
+    std::append_str(&mut t, ": v\n")
+    match travertine::parse(&t) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            match e.kind {
+                MissingColon => { return true }
+                MappingValueNotAllowed => { return true }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_long_key_in_flow_mapping_allowed() -> bool {
+    var t: bytes = seq_new()
+    push(t, '{')
+    for i in 0..1100 {
+        push(t, 'k')
+    }
+    std::append_str(&mut t, ": v}")
+    match travertine::parse(&t) {
+        Ok(doc) => { return travertine::map_len(&doc, 0) == 1 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_bad_indentation_mapping() -> bool {
+    return err("a:\n  b: 1\n c: 2", "ExpectedKey", 0, 0) || err("a:\n  b: 1\n c: 2", "InvalidIndentation", 0, 0)
+}
+
+fn test_sequence_in_mapping_wrong_indent() -> bool {
+    return err("a: 1\n- b", "ExpectedKey", 2, 1)
+}
+
+fn test_mapping_value_not_allowed() -> bool {
+    return err("a: b: c", "MappingValueNotAllowed", 1, 5)
+}
+
+fn test_block_entry_not_allowed() -> bool {
+    return err("a: - b", "BlockEntryNotAllowed", 1, 4)
+}
+
+fn test_missing_colon() -> bool {
+    return err("a: 1\nb\nc: 2", "MissingColon", 0, 0) || err("a: 1\nb\nc: 2", "ExpectedKey", 0, 0)
+}
+
+fn test_tab_indentation_rejected() -> bool {
+    return err("a:\n\tb: 1", "TabIndentation", 0, 0)
+}
+
+fn test_tab_after_indicator_allowed() -> bool {
+    return jx("-\ta\n- b:\tc", "[\"a\",{\"b\":\"c\"}]")
+}
+
+fn test_duplicate_keys_rejected() -> bool {
+    return err("a: 1\nb: 2\na: 3", "DuplicateKey", 3, 1)
+}
+
+fn test_duplicate_keys_by_value() -> bool {
+    return err("0x10: a\n16: b", "DuplicateKey", 2, 1) && err("{null: a, ~: b}", "DuplicateKey", 0, 0)
+}
+
+fn test_different_types_not_duplicates() -> bool {
+    return jx("1: a\n'1': b", "{\"1\":\"a\",\"1\":\"b\"}")
+}
+
+fn test_duplicate_keys_kept() -> bool {
+    var o = travertine::parse_options()
+    o.duplicate_keys = Duplicates::KeepAll
+    let b = std::bytes_from_str("a: 1\na: 2")
+    match travertine::parse_with(&b, &o) {
+        Ok(doc) => { return travertine::map_len(&doc, 0) == 2 && travertine::i64_or(&doc, 0, "a", 0) == 1 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_many_keys_duplicate_detected() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..500 {
+        std::append_str(&mut t, "k")
+        std::append_i64_decimal(&mut t, i as i64)
+        std::append_str(&mut t, ": 1\n")
+    }
+    std::append_str(&mut t, "k250: 2\n")
+    match travertine::parse(&t) {
+        Ok(doc) => { return false }
+        Err(e) => { return e.line == 501 }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comments, documents and directives
+// ---------------------------------------------------------------------------
+
+fn test_comments_everywhere() -> bool {
+    return jx("# head\na: 1 # one\n# mid\nb: [2, # two\n  3] # end\n", "{\"a\":1,\"b\":[2,3]}")
+}
+
+fn test_comment_needs_space() -> bool {
+    return jx("a: b#c", "{\"a\":\"b#c\"}") && err("a: \"b\"#c", "InvalidComment", 0, 0)
+}
+
+fn test_empty_stream() -> bool {
+    let doc = pdoc("")
+    let doc2 = pdoc("# only a comment\n\n")
+    return travertine::document_count(&doc) == 0 && travertine::document_count(&doc2) == 0 &&
+        travertine::document_root(&doc, 0) == -1
+}
+
+fn test_explicit_empty_document() -> bool {
+    return jx("---\n", "null") && jx("--- # c\n...\n", "null")
+}
+
+fn test_multi_document_stream() -> bool {
+    return jx("a: 1\n---\nb: 2\n--- 3\n...\n--- [4]\n", "{\"a\":1}\n{\"b\":2}\n3\n[4]")
+}
+
+fn test_document_roots() -> bool {
+    let doc = pdoc("--- a\n--- [b, c]\n--- {d: e}\n")
+    let r1 = travertine::document_root(&doc, 1)
+    let r2 = travertine::document_root(&doc, 2)
+    return travertine::document_count(&doc) == 3 && travertine::document_root(&doc, 0) == 0 &&
+        travertine::array_len(&doc, r1) == 2 && travertine::map_len(&doc, r2) == 1
+}
+
+fn test_document_end_then_bare_document() -> bool {
+    return jx("a\n...\nb\n", "\"a\"\n\"b\"")
+}
+
+fn test_content_after_document_end() -> bool {
+    return err("a\n... b\n", "UnexpectedCharacter", 0, 0)
+}
+
+fn test_yaml_directive() -> bool {
+    return jx("%YAML 1.2\n---\na: 1\n", "{\"a\":1}") && jx("%YAML 1.1\n--- x\n", "\"x\"")
+}
+
+fn test_yaml_directive_major_2_rejected() -> bool {
+    return err("%YAML 2.0\n---\na\n", "UnsupportedVersion", 1, 1)
+}
+
+fn test_duplicate_yaml_directive() -> bool {
+    return err("%YAML 1.2\n%YAML 1.2\n---\n", "DuplicateDirective", 2, 1)
+}
+
+fn test_directive_without_document() -> bool {
+    return err("%YAML 1.2\n", "ExpectedDocumentStart", 0, 0)
+}
+
+fn test_directive_after_open_document() -> bool {
+    return err("a: 1\n%YAML 1.2\n---\nb\n", "InvalidDirective", 2, 1) || err("a: 1\n%YAML 1.2\n---\nb\n", "MissingColon", 0, 0)
+}
+
+fn test_directive_needs_end_marker() -> bool {
+    // After a plain scalar, a % line would continue the scalar; after [a] it starts a directive.
+    return err("--- [a]\n%YAML 1.2\n--- b\n", "InvalidDirective", 2, 1) && jx("--- a\n...\n%YAML 1.2\n--- b\n", "\"a\"\n\"b\"") &&
+        jx("--- a\n%YAML 1.2\n", "\"a %YAML 1.2\"")
+}
+
+fn test_reserved_directive_ignored() -> bool {
+    return jx("%FOO bar baz # c\n--- x\n", "\"x\"") && jx("%YAML1.2\n---\nk: v\n", "{\"k\":\"v\"}")
+}
+
+fn test_tag_directive() -> bool {
+    let doc = pdoc("%TAG !e! tag:example.com,2000:app/\n--- !e!foo bar\n")
+    var t: bytes = seq_new()
+    let ok = travertine::tag_copy(&doc, 0, &mut t)
+    return ok && std::bytes_eq_str(&t, "tag:example.com,2000:app/foo")
+}
+
+fn test_tag_directive_scoped_to_document() -> bool {
+    return err("%TAG !e! tag:e.com:\n--- !e!a x\n--- !e!b y\n", "UndefinedTagHandle", 3, 5)
+}
+
+fn test_tag_directive_redefines_secondary_handle() -> bool {
+    let doc = pdoc("%TAG !! tag:example.com,2000:\n--- !!int 1\n")
+    var t: bytes = seq_new()
+    let ok = travertine::tag_copy(&doc, 0, &mut t)
+    // !!int now means tag:example.com,2000:int, a custom tag: the value stays a string.
+    return ok && std::bytes_eq_str(&t, "tag:example.com,2000:int") && travertine::string_eq(&doc, 0, "1")
+}
+
+fn test_duplicate_tag_directive() -> bool {
+    return err("%TAG !a! x:\n%TAG !a! y:\n--- b\n", "DuplicateDirective", 2, 1)
+}
+
+fn test_byte_order_mark() -> bool {
+    return jx("\xef\xbb\xbfa: 1", "{\"a\":1}")
+}
+
+fn test_bare_document_after_explicit_end() -> bool {
+    return jx("--- a\n...\n# c\nb: 2\n", "\"a\"\n{\"b\":2}")
+}
+
+// ---------------------------------------------------------------------------
+// Anchors and aliases
+// ---------------------------------------------------------------------------
+
+fn test_alias_shares_node() -> bool {
+    let doc = pdoc("a: &x {k: v}\nb: *x\nc: *x")
+    let a = at_path(&doc, "a")
+    return a >= 0 && a == at_path(&doc, "b") && a == at_path(&doc, "c") && travertine::node_count(&doc) == 7
+}
+
+fn test_alias_json_expands() -> bool {
+    return jx("a: &x [1, 2]\nb: *x", "{\"a\":[1,2],\"b\":[1,2]}")
+}
+
+fn test_anchor_on_scalar_and_key() -> bool {
+    return jx("&k key: &v value\nother: *k\n*v : x", "{\"key\":\"value\",\"other\":\"key\",\"value\":\"x\"}")
+}
+
+fn test_anchor_redefinition() -> bool {
+    return jx("- &a 1\n- *a\n- &a 2\n- *a", "[1,1,2,2]")
+}
+
+fn test_undefined_alias() -> bool {
+    return err("a: *nope", "UndefinedAlias", 1, 4)
+}
+
+fn test_alias_before_anchor() -> bool {
+    return err("- *a\n- &a x", "UndefinedAlias", 1, 3)
+}
+
+fn test_recursive_alias() -> bool {
+    return err("&a [1, *a]", "RecursiveAlias", 1, 8) && err("a: &x\n  b: *x", "RecursiveAlias", 0, 0)
+}
+
+fn test_anchors_scoped_to_document() -> bool {
+    return err("--- &a x\n--- *a\n", "UndefinedAlias", 2, 5)
+}
+
+fn test_alias_with_properties_rejected() -> bool {
+    return err("a: &b *c", "InvalidAnchor", 0, 0) || err("a: &b *c", "UndefinedAlias", 0, 0)
+}
+
+fn test_two_anchors_rejected() -> bool {
+    return err("a: &x &y 1", "InvalidAnchor", 1, 7)
+}
+
+fn test_empty_anchor_rejected() -> bool {
+    return err("a: & 1", "InvalidAnchor", 0, 0)
+}
+
+fn test_anchor_names_with_colons() -> bool {
+    return jx("- &a: x\n- *a:", "[\"x\",\"x\"]")
+}
+
+fn test_properties_need_separation() -> bool {
+    return err("&a[1]", "InvalidAnchor", 1, 3) && err("a: !t{}", "InvalidTag", 1, 6) && jx("[&a , &b]", "[null,null]") &&
+        jx("{a: &x}", "{\"a\":null}") && err("- *a[", "InvalidAnchor", 0, 0)
+}
+
+fn test_compact_value_after_explicit_key_only() -> bool {
+    // `: - x` is a compact sequence only after `? key`; after an empty implicit key it is an error.
+    return jx("? a\n: - x\n  - y", "{\"a\":[\"x\",\"y\"]}") && jx("? a\n: b: c", "{\"a\":{\"b\":\"c\"}}") &&
+        err("a: 1\n: - x", "BlockEntryNotAllowed", 2, 3) && err("a:\n  : b: c", "MappingValueNotAllowed", 0, 0) &&
+        jx(": - x", "ERR:BlockEntryNotAllowed") && jx("? x: 1\n: - y", "{\"{\\\"x\\\":1}\":[\"y\"]}")
+}
+
+fn test_tab_before_top_level_flow_node() -> bool {
+    return jx("\t{a: 1}", "{\"a\":1}") && jx("\t0.5", "0.5")
+}
+
+fn test_anchor_copy() -> bool {
+    let doc = pdoc("a: &anc 1\nb: 2")
+    var t: bytes = seq_new()
+    let ok = travertine::anchor_copy(&doc, at_path(&doc, "a"), &mut t)
+    var u: bytes = seq_new()
+    let none = travertine::anchor_copy(&doc, at_path(&doc, "b"), &mut u)
+    return ok && std::bytes_eq_str(&t, "anc") && !none && len(u) == 0
+}
+
+// A "billion laughs" document: nine levels, each nine aliases of the last.
+fn laughs() -> bytes {
+    var t: bytes = seq_new()
+    std::append_str(&mut t, "a0: &a0 [x, x, x, x, x, x, x, x, x]\n")
+    for i in 1..10 {
+        std::append_str(&mut t, "a")
+        std::append_i64_decimal(&mut t, i as i64)
+        std::append_str(&mut t, ": &a")
+        std::append_i64_decimal(&mut t, i as i64)
+        std::append_str(&mut t, " [")
+        for j in 0..9 {
+            if j > 0 {
+                std::append_str(&mut t, ", ")
+            }
+            std::append_str(&mut t, "*a")
+            std::append_i64_decimal(&mut t, (i - 1) as i64)
+        }
+        std::append_str(&mut t, "]\n")
+    }
+    return t
+}
+
+fn test_billion_laughs_parses_small() -> bool {
+    let t = laughs()
+    match travertine::parse(&t) {
+        Ok(doc) => { return travertine::node_count(&doc) < 120 }
+        Err(e) => { return false }
+    }
+}
+
+fn test_billion_laughs_json_stops() -> bool {
+    let t = laughs()
+    match travertine::parse(&t) {
+        Ok(doc) => {
+            var out: bytes = seq_new()
+            match travertine::to_json(&doc, 0, &mut out) {
+                Ok(x) => { return false }
+                Err(e) => {
+                    match e {
+                        BudgetExceeded => { return true }
+                        _ => { return false }
+                    }
+                }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_billion_laughs_expanded_size() -> bool {
+    let t = laughs()
+    let doc = pdoc("a: &x [1, 2]\nb: [*x, *x]")
+    var ok = false
+    match travertine::expanded_size(&doc, 0, 1000) {
+        Ok(n) => { ok = n == 13 }
+        Err(e) => { }
+    }
+    match travertine::parse(&t) {
+        Ok(big) => {
+            match travertine::expanded_size(&big, 0, 1000000) {
+                Ok(n) => { return false }
+                Err(e) => { return ok }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_billion_laughs_emits_with_aliases() -> bool {
+    let t = laughs()
+    match travertine::parse(&t) {
+        Ok(doc) => {
+            var out: bytes = seq_new()
+            match travertine::emit(&doc, &mut out) {
+                Ok(x) => {
+                    // Fully expanded the tree would hold 9^10 leaves: equal() gives up, so
+                    // compare the shape of the arena and the first level instead.
+                    let again = pdoc_bytes(&out)
+                    return len(out) < 2000 && travertine::node_count(&again) == travertine::node_count(&doc) &&
+                        travertine::equal(&doc, 1, &again, 1) && travertine::equal(&doc, 4, &again, 4)
+                }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_billion_laughs_equal_stops() -> bool {
+    let t = laughs()
+    match travertine::parse(&t) {
+        Ok(a) => {
+            match travertine::parse(&t) {
+                Ok(b) => { return !travertine::equal(&a, 0, &b, 0) && travertine::equal(&a, 1, &b, 1) }
+                Err(e) => { return false }
+            }
+        }
+        Err(e) => { return false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tags
+// ---------------------------------------------------------------------------
+
+fn test_core_tags_on_scalars() -> bool {
+    return jx("[!!str 1, !!int '2', !!float 3, !!bool 'true', !!null '', !!str ~, !!float .5]", "[\"1\",2,3.0,true,null,\"~\",0.5]")
+}
+
+fn test_core_tag_mismatch() -> bool {
+    return err("!!int abc", "TagMismatch", 1, 1) && err("a: !!bool yes", "TagMismatch", 1, 4) &&
+        err("!!null 0", "TagMismatch", 0, 0) && err("!!float x", "TagMismatch", 0, 0)
+}
+
+fn test_collection_tag_mismatch() -> bool {
+    return err("!!map [a]", "TagMismatch", 1, 1) && err("!!str {a: b}", "TagMismatch", 0, 0) &&
+        err("!!seq x", "TagMismatch", 0, 0) && jx("!!seq [a]", "[\"a\"]") && jx("!!map {a: b}", "{\"a\":\"b\"}")
+}
+
+fn test_non_specific_tag_makes_string() -> bool {
+    return jx("[! 12, ! true, ! ~]", "[\"12\",\"true\",\"~\"]")
+}
+
+fn test_custom_tags_preserved() -> bool {
+    let doc = pdoc("a: !point {x: 1}\nb: !local 12\nc: !<tag:example.com,2024:v> x")
+    var t1: bytes = seq_new()
+    var t2: bytes = seq_new()
+    var t3: bytes = seq_new()
+    let ok = travertine::tag_copy(&doc, at_path(&doc, "a"), &mut t1) &&
+        travertine::tag_copy(&doc, at_path(&doc, "b"), &mut t2) &&
+        travertine::tag_copy(&doc, at_path(&doc, "c"), &mut t3)
+    return ok && std::bytes_eq_str(&t1, "!point") && std::bytes_eq_str(&t2, "!local") &&
+        std::bytes_eq_str(&t3, "tag:example.com,2024:v") && travertine::string_eq(&doc, at_path(&doc, "b"), "12") &&
+        travertine::map_len(&doc, at_path(&doc, "a")) == 1
+}
+
+fn test_has_tag() -> bool {
+    let doc = pdoc("a: !!binary aGk=\nb: plain")
+    let a = at_path(&doc, "a")
+    return travertine::has_tag(&doc, a, "!!binary") && travertine::has_tag(&doc, a, "tag:yaml.org,2002:binary") &&
+        !travertine::has_tag(&doc, a, "!!str") && !travertine::has_tag(&doc, at_path(&doc, "b"), "!!str")
+}
+
+fn test_tag_uri_escapes() -> bool {
+    let doc = pdoc("!<tag:x.com,2000:a%20b> v")
+    var t: bytes = seq_new()
+    let ok = travertine::tag_copy(&doc, 0, &mut t)
+    return ok && std::bytes_eq_str(&t, "tag:x.com,2000:a b")
+}
+
+fn test_bad_tag_escape() -> bool {
+    return err("!a%zz v", "InvalidTag", 0, 0) && err("!<x", "InvalidTag", 0, 0)
+}
+
+fn test_undefined_tag_handle() -> bool {
+    return err("!e!foo bar", "UndefinedTagHandle", 1, 1)
+}
+
+fn test_two_tags_rejected() -> bool {
+    return err("!a !b c", "InvalidTag", 1, 4)
+}
+
+fn test_binary_tag() -> bool {
+    let doc = pdoc("b: !!binary |\n  aGVs\n  bG8=\n")
+    var out: bytes = seq_new()
+    let ok = travertine::binary_decode(&doc, at_path(&doc, "b"), &mut out)
+    return ok && std::bytes_eq_str(&out, "hello") && err("!!binary '@@@'", "TagMismatch", 0, 0)
+}
+
+fn test_binary_decode_rejects_bad_text() -> bool {
+    let doc = pdoc("[aGk, 'a=b=', 5]")
+    var out: bytes = seq_new()
+    return !travertine::binary_decode(&doc, travertine::array_at(&doc, 0, 0), &mut out) &&
+        !travertine::binary_decode(&doc, travertine::array_at(&doc, 0, 1), &mut out) &&
+        !travertine::binary_decode(&doc, travertine::array_at(&doc, 0, 2), &mut out)
+}
+
+fn test_set_and_omap_kept_as_collections() -> bool {
+    return jx("!!set {a, b}", "{\"a\":null,\"b\":null}") && jx("!!omap [a: 1, b: 2]", "[{\"a\":1},{\"b\":2}]")
+}
+
+fn test_tag_then_anchor_either_order() -> bool {
+    return jx("[!!str &a 1, &b !!str 2, *a, *b]", "[\"1\",\"2\",\"1\",\"2\"]")
+}
+
+fn test_tag_on_empty_value() -> bool {
+    return jx("a: !!str\nb: !!null", "{\"a\":\"\",\"b\":null}")
+}
+
+// ---------------------------------------------------------------------------
+// Merge keys
+// ---------------------------------------------------------------------------
+
+fn merge_opts() -> ParseOptions {
+    var o = travertine::parse_options()
+    o.merge_keys = true
+    return o
+}
+
+fn test_merge_off_by_default() -> bool {
+    return jx("base: &b {x: 1}\nm:\n  <<: *b\n  y: 2", "{\"base\":{\"x\":1},\"m\":{\"<<\":{\"x\":1},\"y\":2}}")
+}
+
+fn test_merge_single_map() -> bool {
+    let o = merge_opts()
+    return jo("base: &b {x: 1, y: 1}\nm:\n  <<: *b\n  y: 2", &o, "{\"base\":{\"x\":1,\"y\":1},\"m\":{\"y\":2,\"x\":1}}")
+}
+
+fn test_merge_sequence_earlier_wins() -> bool {
+    let o = merge_opts()
+    return jo("- &a {x: 1}\n- &b {x: 2, z: 3}\n- <<: [*a, *b]\n  w: 0", &o, "[{\"x\":1},{\"x\":2,\"z\":3},{\"w\":0,\"x\":1,\"z\":3}]")
+}
+
+fn test_merge_explicit_keys_win_whatever_order() -> bool {
+    let o = merge_opts()
+    return jo("- &a {k: 1}\n- k: 2\n  <<: *a", &o, "[{\"k\":1},{\"k\":2}]")
+}
+
+fn test_merge_spec_example() -> bool {
+    // The four forms of the example at https://yaml.org/type/merge.html.
+    let o = merge_opts()
+    let t = "- &CENTER { x: 1, y: 2 }\n- &LEFT { x: 0, y: 2 }\n- &BIG { r: 10 }\n- &SMALL { r: 1 }\n- x: 1\n  y: 2\n  r: 10\n  label: center/big\n- << : *CENTER\n  r: 10\n  label: center/big\n- << : [ *CENTER, *BIG ]\n  label: center/big\n- << : [ *BIG, *LEFT, *SMALL ]\n  x: 1\n  label: center/big\n"
+    let b = std::bytes_from_str(&t)
+    match travertine::parse_with(&b, &o) {
+        Ok(doc) => {
+            let want = travertine::array_at(&doc, 0, 4)
+            return travertine::equal(&doc, want, &doc, travertine::array_at(&doc, 0, 5)) &&
+                travertine::equal(&doc, want, &doc, travertine::array_at(&doc, 0, 6)) &&
+                travertine::equal(&doc, want, &doc, travertine::array_at(&doc, 0, 7))
+        }
+        Err(e) => { return false }
+    }
+}
+
+fn test_merge_invalid_value() -> bool {
+    let o = merge_opts()
+    return jo("<<: 1", &o, "ERR:InvalidMerge") && jo("<<: [a]", &o, "ERR:InvalidMerge")
+}
+
+fn test_merge_quoted_key_is_not_merge() -> bool {
+    let o = merge_opts()
+    return jo("'<<': {a: 1}", &o, "{\"<<\":{\"a\":1}}")
+}
+
+fn test_merge_tagged_key() -> bool {
+    let o = merge_opts()
+    return jo("!!merge '<<': {a: 1}\nb: 2", &o, "{\"b\":2,\"a\":1}")
+}
+
+fn test_merge_nested_merges() -> bool {
+    let o = merge_opts()
+    return jo("a: &a {x: 1}\nb: &b {<<: *a, y: 2}\nc: {<<: *b, z: 3}", &o, "{\"a\":{\"x\":1},\"b\":{\"y\":2,\"x\":1},\"c\":{\"z\":3,\"y\":2,\"x\":1}}")
+}
+
+// ---------------------------------------------------------------------------
+// Errors: positions and messages
+// ---------------------------------------------------------------------------
+
+fn test_error_position_fields() -> bool {
+    let b = std::bytes_from_str("a: 1\nb: [1, 2\nc: 3\n")
+    match travertine::parse(&b) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            return e.line == 3 && e.column == 1 && e.offset == 14 && e.context_line == 2 && e.context_column == 4 && e.context == 14
+        }
+    }
+}
+
+fn test_error_message_simple() -> bool {
+    return msg_is("a: b: c", "line 1, column 5: mapping values are not allowed in this context")
+}
+
+fn test_error_message_with_context() -> bool {
+    return msg_is("key: [a, b\n  , c\n", "line 3, column 1: did not find expected ',' or ']' (while parsing a flow sequence at line 1, column 6)") &&
+        msg_is("key: {a: b\nother: 1\n", "line 2, column 1: found a line inside a flow collection that is not indented enough (is a closing bracket missing?) (while parsing a flow mapping at line 1, column 6)")
+}
+
+fn test_error_message_simple_key() -> bool {
+    return msg_is("a:\n  b\n  c: d", "line 3, column 4: mapping values are not allowed in this context")
+}
+
+fn test_error_message_block_mapping() -> bool {
+    return msg_is("a: 1\n- b", "line 2, column 1: did not find expected key (while parsing a block mapping at line 1, column 1)")
+}
+
+fn test_error_message_alias() -> bool {
+    return msg_is("x: *y", "line 1, column 4: found undefined alias")
+}
+
+fn test_error_message_duplicate() -> bool {
+    return msg_is("a: 1\na: 2", "line 2, column 1: found duplicate key (while composing a mapping at line 1, column 1)")
+}
+
+fn test_invalid_utf8() -> bool {
+    var b: bytes = seq_new()
+    std::append_str(&mut b, "a: \"x")
+    push(b, 255)
+    std::append_str(&mut b, "\"")
+    match travertine::parse(&b) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            match e.kind {
+                InvalidUtf8 => { return e.offset == 5 && e.line == 1 && e.column == 6 }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_overlong_and_surrogate_utf8() -> bool {
+    var a: bytes = seq_new()
+    push(a, 192)
+    push(a, 175)
+    var b: bytes = seq_new()
+    push(b, 237)
+    push(b, 160)
+    push(b, 128)
+    var ok = false
+    match travertine::parse(&a) {
+        Ok(doc) => { }
+        Err(e) => { ok = true }
+    }
+    match travertine::parse(&b) {
+        Ok(doc) => { return false }
+        Err(e) => { return ok }
+    }
+}
+
+fn test_control_characters_rejected() -> bool {
+    return err("a: \x01", "InvalidCharacter", 1, 4) && err("a\x7f", "InvalidCharacter", 1, 2) && err("\"\x00\"", "InvalidCharacter", 1, 2)
+}
+
+fn test_c1_control_rejected_nel_allowed() -> bool {
+    return err("a: \xc2\x80", "InvalidCharacter", 1, 4) && jx("a: \xc2\x85", "{\"a\":\"\xc2\x85\"}")
+}
+
+fn test_error_kind_names() -> bool {
+    var n: bytes = seq_new()
+    let a = travertine::error_kind_name(ErrorKind::TabIndentation)
+    std::append_str(&mut n, &a)
+    return std::bytes_eq_str(&n, "TabIndentation")
+}
+
+fn test_line_counts_cr_breaks() -> bool {
+    return err("a: 1\rb: 2\rc: [\r", "ExpectedNodeContent", 4, 1) || err("a: 1\rb: 2\rc: [\r", "ExpectedFlowSequenceEnd", 4, 1)
+}
+
+fn test_unexpected_character_at_start() -> bool {
+    return err("@foo", "UnexpectedCharacter", 1, 1)
+}
+
+fn test_events_api_reports_errors() -> bool {
+    let b = std::bytes_from_str("[a, b")
+    var out: bytes = seq_new()
+    match travertine::append_events(&b, &mut out) {
+        Ok(x) => { return false }
+        Err(e) => { return std::bytes_starts_with_str(&out, "+STR\n+DOC\n+SEQ []\n=VAL :a\n=VAL :b\n") }
+    }
+}
+
+fn test_events_notation() -> bool {
+    return events_is("--- !!str &a 'x\\y'\n...\n", "+STR\n+DOC ---\n=VAL &a <tag:yaml.org,2002:str> 'x\\\\y\n-DOC ...\n-STR\n") &&
+        events_is("{a: [*x]}", "+STR\n+DOC\n+MAP {}\n=VAL :a\n+SEQ []\n=ALI *x\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+fn nested(n: i32, open: &str, close: &str) -> bytes {
+    var t: bytes = seq_new()
+    for i in 0..n {
+        std::append_str(&mut t, open)
+    }
+    for i in 0..n {
+        std::append_str(&mut t, close)
+    }
+    return t
+}
+
+fn test_depth_limit_flow() -> bool {
+    let ok_t = nested(128, "[", "]")
+    let bad_t = nested(129, "[", "]")
+    var ok = false
+    match travertine::parse(&ok_t) {
+        Ok(doc) => { ok = true }
+        Err(e) => { }
+    }
+    match travertine::parse(&bad_t) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            match e.kind {
+                TooDeep => { return ok }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_depth_limit_block() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..200 {
+        for j in 0..i {
+            push(t, ' ')
+        }
+        std::append_str(&mut t, "k:\n")
+    }
+    match travertine::parse(&t) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            match e.kind {
+                TooDeep => { return true }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_depth_limit_raised_and_clamped() -> bool {
+    var o = travertine::parse_options()
+    o.max_depth = 5000
+    let t = nested(1000, "[", "]")
+    let t2 = nested(1001, "{a: ", "}")
+    var ok = false
+    match travertine::parse_with(&t, &o) {
+        Ok(doc) => {
+            var out: bytes = seq_new()
+            match travertine::emit(&doc, &mut out) {
+                Ok(x) => { ok = true }
+                Err(e) => { }
+            }
+        }
+        Err(e) => { }
+    }
+    match travertine::parse_with(&t2, &o) {
+        Ok(doc) => { return false }
+        Err(e) => { return ok }
+    }
+}
+
+fn test_deep_input_never_traps() -> bool {
+    let t = nested(100000, "[", "]")
+    let t2 = nested(100000, "- ", "")
+    var ok = false
+    match travertine::parse(&t) {
+        Ok(doc) => { }
+        Err(e) => { ok = true }
+    }
+    match travertine::parse(&t2) {
+        Ok(doc) => { return false }
+        Err(e) => { return ok }
+    }
+}
+
+fn test_node_limit() -> bool {
+    var o = travertine::parse_options()
+    o.max_nodes = 5
+    let a = std::bytes_from_str("[1, 2, 3, 4]")
+    let b = std::bytes_from_str("[1, 2, 3, 4, 5]")
+    var ok = false
+    match travertine::parse_with(&a, &o) {
+        Ok(doc) => { ok = true }
+        Err(e) => { }
+    }
+    match travertine::parse_with(&b, &o) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            match e.kind {
+                TooManyNodes => { return ok }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_input_length_limit() -> bool {
+    var o = travertine::parse_options()
+    o.max_input_len = 4
+    let a = std::bytes_from_str("abcd")
+    let b = std::bytes_from_str("abcde")
+    var ok = false
+    match travertine::parse_with(&a, &o) {
+        Ok(doc) => { ok = true }
+        Err(e) => { }
+    }
+    match travertine::parse_with(&b, &o) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            match e.kind {
+                TooLarge => { return ok }
+                _ => { return false }
+            }
+        }
+    }
+}
+
+fn test_limit_functions() -> bool {
+    return travertine::max_depth() == 128 && travertine::hard_max_depth() == 1000 &&
+        travertine::max_input_len() == 67108864 && travertine::max_nodes() == 16777216 && travertine::walk_budget() == 10000000
+}
+
+fn test_default_options() -> bool {
+    let o = travertine::parse_options()
+    var core = false
+    match o.schema {
+        Core => { core = true }
+        _ => { }
+    }
+    let e = travertine::emit_options()
+    return core && !o.merge_keys && o.max_depth == 128 && e.indent == 2 && !e.flow && e.indent_sequences &&
+        !e.explicit_start && e.literal_strings
+}
+
+// ---------------------------------------------------------------------------
+// Readers
+// ---------------------------------------------------------------------------
+
+fn cfg() -> Document {
+    return pdoc("name: demo\nserver:\n  port: 8080\n  ratio: 0.5\n  tls: true\n  hosts: [a.example, b.example]\n  \"dotted.key\": 1\nlist:\n  - {id: 7}\n  - {id: 8}\n")
+}
+
+fn test_get() -> bool {
+    let doc = cfg()
+    let s = travertine::get(&doc, 0, "server")
+    return travertine::i64_or(&doc, travertine::get(&doc, s, "port"), "", 0) == 8080 &&
+        travertine::get(&doc, 0, "missing") == -1 && travertine::get(&doc, -1, "x") == -1 &&
+        travertine::get(&doc, travertine::get(&doc, 0, "name"), "x") == -1
+}
+
+fn test_get_bytes() -> bool {
+    let doc = cfg()
+    let k = std::bytes_from_str("name")
+    return travertine::string_eq(&doc, travertine::get_bytes(&doc, 0, &k), "demo")
+}
+
+fn test_get_scalar_key_by_text() -> bool {
+    let doc = pdoc("1: one\ntrue: yes\n~: nothing\n0x1F: hex")
+    return travertine::string_eq(&doc, travertine::get(&doc, 0, "1"), "one") &&
+        travertine::string_eq(&doc, travertine::get(&doc, 0, "true"), "yes") &&
+        travertine::string_eq(&doc, travertine::get(&doc, 0, "~"), "nothing") &&
+        travertine::string_eq(&doc, travertine::get(&doc, 0, "0x1F"), "hex") &&
+        travertine::get(&doc, 0, "31") == -1
+}
+
+fn test_get_path() -> bool {
+    let doc = cfg()
+    return travertine::string_eq(&doc, at_path(&doc, "server.hosts.1"), "b.example") &&
+        travertine::i64_or(&doc, 0, "list.1.id", 0) == 8 && at_path(&doc, "server.hosts.2") == -1 &&
+        at_path(&doc, "server.hosts.x") == -1 && at_path(&doc, "") == 0 && at_path(&doc, "name.x") == -1 &&
+        at_path(&doc, "server.dotted.key") == -1 && at_path(&doc, "list.-1") == -1 && at_path(&doc, "list.99999999999") == -1
+}
+
+fn test_get_path_from() -> bool {
+    let doc = cfg()
+    let s = at_path(&doc, "server")
+    return travertine::get_path_from(&doc, s, "port") == at_path(&doc, "server.port") &&
+        travertine::get_path_from(&doc, -1, "port") == -1 && travertine::get_path_from(&doc, s, "") == s
+}
+
+fn test_or_readers() -> bool {
+    let doc = cfg()
+    var host: bytes = seq_new()
+    let found = travertine::string_or(&doc, 0, "server.hosts.0", "none", &mut host)
+    var dflt: bytes = seq_new()
+    let nf = travertine::string_or(&doc, 0, "server.port", "none", &mut dflt)
+    return travertine::i64_or(&doc, 0, "server.port", 1) == 8080 && travertine::i64_or(&doc, 0, "server.ratio", 1) == 1 &&
+        travertine::f64_or(&doc, 0, "server.ratio", 0.0) == 0.5 && travertine::f64_or(&doc, 0, "server.port", 0.0) == 8080.0 &&
+        travertine::bool_or(&doc, 0, "server.tls", false) && travertine::bool_or(&doc, 0, "name", true) &&
+        found && std::bytes_eq_str(&host, "a.example") && !nf && std::bytes_eq_str(&dflt, "none")
+}
+
+fn test_kinds() -> bool {
+    let doc = pdoc("[~, true, 1, 1.5, s, [], {}]")
+    var names: bytes = seq_new()
+    for i in 0..8 {
+        match travertine::kind(&doc, travertine::array_at(&doc, 0, i)) {
+            Missing => { push(names, 'M') }
+            Null => { push(names, 'N') }
+            Bool => { push(names, 'B') }
+            Integer => { push(names, 'I') }
+            Float => { push(names, 'F') }
+            String => { push(names, 'S') }
+            Array => { push(names, 'A') }
+            Map => { push(names, 'O') }
+        }
+    }
+    return std::bytes_eq_str(&names, "NBIFSAOM")
+}
+
+fn test_lengths_on_wrong_kinds() -> bool {
+    let doc = pdoc("a: [1]\nb: x")
+    let a = at_path(&doc, "a")
+    let b = at_path(&doc, "b")
+    return travertine::array_len(&doc, a) == 1 && travertine::array_len(&doc, b) == -1 && travertine::map_len(&doc, a) == -1 &&
+        travertine::map_len(&doc, 0) == 2 && travertine::string_len(&doc, b) == 1 && travertine::string_len(&doc, a) == -1 &&
+        travertine::array_at(&doc, a, 1) == -1 && travertine::array_at(&doc, a, -1) == -1 && travertine::array_at(&doc, b, 0) == -1
+}
+
+fn test_string_copy() -> bool {
+    let doc = pdoc("a: \"x\\ty\"\nb: 3")
+    var out: bytes = seq_new()
+    let ok = travertine::string_copy(&doc, at_path(&doc, "a"), &mut out)
+    let no = travertine::string_copy(&doc, at_path(&doc, "b"), &mut out)
+    return ok && !no && std::bytes_eq_str(&out, "x\ty")
+}
+
+fn test_scalar_text() -> bool {
+    let doc = pdoc("[0x1F, True, ~, '', .5, [x]]")
+    var t: bytes = seq_new()
+    for i in 0..5 {
+        let ok = travertine::scalar_text(&doc, travertine::array_at(&doc, 0, i), &mut t)
+        push(t, '|')
+    }
+    let none = travertine::scalar_text(&doc, travertine::array_at(&doc, 0, 5), &mut t)
+    return std::bytes_eq_str(&t, "0x1F|True|~||.5|") && !none
+}
+
+fn test_styles() -> bool {
+    let doc = pdoc("a: plain\nb: 'single'\nc: \"double\"\nd: |\n  lit\ne: >\n  fold\nf: [x]\ng:\n  - y\n")
+    var s: bytes = seq_new()
+    let keys = "abcdefg"
+    let kb = std::bytes_from_str(&keys)
+    for i in 0..7 {
+        var k: bytes = seq_new()
+        push(k, kb[i])
+        match travertine::style(&doc, travertine::get_bytes(&doc, 0, &k)) {
+            Any => { push(s, '?') }
+            Plain => { push(s, 'p') }
+            SingleQuoted => { push(s, 's') }
+            DoubleQuoted => { push(s, 'd') }
+            Literal => { push(s, 'l') }
+            Folded => { push(s, 'f') }
+            Block => { push(s, 'B') }
+            Flow => { push(s, 'F') }
+        }
+    }
+    match travertine::style(&doc, 0) {
+        Block => { push(s, 'B') }
+        _ => { push(s, '!') }
+    }
+    match travertine::style(&doc, -5) {
+        Any => { push(s, '?') }
+        _ => { push(s, '!') }
+    }
+    return std::bytes_eq_str(&s, "psdlfFBB?")
+}
+
+fn test_node_positions() -> bool {
+    let doc = pdoc("a: 1\nb:\n  - x\n  - &y z\n")
+    let x = at_path(&doc, "b.0")
+    let z = at_path(&doc, "b.1")
+    return travertine::node_line(&doc, x) == 3 && travertine::node_column(&doc, x) == 5 &&
+        travertine::node_line(&doc, z) == 4 && travertine::node_column(&doc, z) == 5 &&
+        travertine::node_line(&doc, 0) == 1 && travertine::node_column(&doc, 0) == 1 &&
+        travertine::node_line(&doc, 99) == 0
+}
+
+fn test_built_nodes_have_no_position() -> bool {
+    var doc = travertine::new_document()
+    let ok = travertine::set_map(&mut doc, 0)
+    let v = travertine::map_set_i64(&mut doc, 0, "a", 1)
+    return travertine::node_line(&doc, v) == 0 && travertine::node_column(&doc, v) == 0
+}
+
+fn test_missing_ids_are_harmless() -> bool {
+    let doc = pdoc("a")
+    var out: bytes = seq_new()
+    var ok = true
+    match travertine::kind(&doc, -1) {
+        Missing => { }
+        _ => { ok = false }
+    }
+    match travertine::as_i64(&doc, 1000) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match travertine::to_json(&doc, 7, &mut out) {
+        Ok(x) => { ok = false }
+        Err(e) => {
+            match e {
+                MissingNode => { }
+                _ => { ok = false }
+            }
+        }
+    }
+    return ok && !travertine::tag_copy(&doc, -1, &mut out) && !travertine::is_null(&doc, -1) && !travertine::equal(&doc, -1, &doc, -1)
+}
+
+// ---------------------------------------------------------------------------
+// JSON output
+// ---------------------------------------------------------------------------
+
+fn test_json_string_escapes() -> bool {
+    return jx("\"q\\\" b\\\\ \\x01 \\t \\r \\n é\"", "\"q\\\" b\\\\ \\u0001 \\t \\r \\n é\"")
+}
+
+fn test_json_pretty() -> bool {
+    let doc = pdoc("a: [1, {b: c}]\nd: {}\ne: []")
+    var out: bytes = seq_new()
+    match travertine::to_json_pretty(&doc, 0, 2, &mut out) {
+        Ok(x) => { }
+        Err(e) => { return false }
+    }
+    return std::bytes_eq_str(&out, "{\n  \"a\": [\n    1,\n    {\n      \"b\": \"c\"\n    }\n  ],\n  \"d\": {},\n  \"e\": []\n}")
+}
+
+fn test_json_floats() -> bool {
+    return jx("[0.1, 1e21, -0.0, 100.0, 1e-7, 1.50]", "[0.1,1e21,-0.0,100.0,1e-7,1.50]") && jx("[+1.5, .5, 1., 1e400]", "[1.5,0.5,1.0,\".inf\"]")
+}
+
+fn test_json_float_keys() -> bool {
+    return jx("{.inf: a, 0.5: b}", "{\".inf\":\"a\",\"0.5\":\"b\"}")
+}
+
+// ---------------------------------------------------------------------------
+// Equality
+// ---------------------------------------------------------------------------
+
+fn eqt(a: &str, b: &str) -> bool {
+    let da = pdoc(a)
+    let db = pdoc(b)
+    return travertine::equal(&da, 0, &db, 0)
+}
+
+fn test_equal_numbers_by_value() -> bool {
+    return eqt("[0x10, 0o20, 1e2, .nan]", "[16, 16, 100.0, .NaN]") && !eqt("1", "1.0") && !eqt("1", "'1'")
+}
+
+fn test_equal_mappings_unordered() -> bool {
+    return eqt("{a: 1, b: 2, c: 3}", "{c: 3, a: 1, b: 2}") && !eqt("{a: 1, b: 2}", "{a: 1, b: 3}") && !eqt("{a: 1}", "{a: 1, b: 2}")
+}
+
+fn test_equal_sequences_ordered() -> bool {
+    return eqt("[1, 2]", "- 1\n- 2") && !eqt("[1, 2]", "[2, 1]")
+}
+
+fn test_equal_ignores_style_anchor_and_core_tags() -> bool {
+    return eqt("a: &x 'v'\nb: *x", "{a: v, b: \"v\"}") && eqt("!!str x", "x") && eqt("!!int 3", "3")
+}
+
+fn test_equal_custom_tags_matter() -> bool {
+    return !eqt("!a x", "!b x") && !eqt("!a x", "x") && eqt("!a x", "!a 'x'")
+}
+
+fn test_equal_documents() -> bool {
+    let a = pdoc("--- 1\n--- 2\n")
+    let b = pdoc("1\n---\n2\n")
+    let c = pdoc("1\n")
+    return travertine::equal_documents(&a, &b) && !travertine::equal_documents(&a, &c)
+}
+
+fn test_equal_big_ints() -> bool {
+    return eqt("123456789012345678901234567890", "123456789012345678901234567890") && !eqt("123456789012345678901234567890", "1")
+}
+
+// ---------------------------------------------------------------------------
+// Building
+// ---------------------------------------------------------------------------
+
+fn built() -> Document {
+    var doc = travertine::new_document()
+    let ok = travertine::set_map(&mut doc, 0)
+    let t = travertine::map_set_str(&mut doc, 0, "title", "demo")
+    let s = travertine::map_set_map(&mut doc, 0, "server")
+    let p = travertine::map_set_i64(&mut doc, s, "port", 8080)
+    let r = travertine::map_set_f64(&mut doc, s, "ratio", 0.75)
+    let b = travertine::map_set_bool(&mut doc, s, "tls", true)
+    let n = travertine::map_set_null(&mut doc, s, "proxy")
+    let tags = travertine::map_set_array(&mut doc, s, "tags")
+    let t0 = travertine::array_push_str(&mut doc, tags, "a b")
+    let t1 = travertine::array_push_str(&mut doc, tags, "yes")
+    let t2 = travertine::array_push_i64(&mut doc, tags, -3)
+    let t3 = travertine::array_push_f64(&mut doc, tags, 2.0)
+    let t4 = travertine::array_push_bool(&mut doc, tags, false)
+    let t5 = travertine::array_push_null(&mut doc, tags)
+    let inner = travertine::array_push_map(&mut doc, tags)
+    let k = travertine::map_set_str(&mut doc, inner, "k", "line1\nline2\n")
+    let arr = travertine::array_push_array(&mut doc, tags)
+    return doc
+}
+
+fn test_builder_emit() -> bool {
+    let doc = built()
+    return emits_doc(&doc, "title: demo\nserver:\n  port: 8080\n  ratio: 0.75\n  tls: true\n  proxy: null\n  tags:\n    - a b\n    - 'yes'\n    - -3\n    - 2.0\n    - false\n    - null\n    - k: |\n        line1\n        line2\n    - []\n")
+}
+
+fn test_builder_round_trip() -> bool {
+    let doc = built()
+    return rt_all(&doc, &travertine::parse_options())
+}
+
+fn test_builder_reads_back() -> bool {
+    let doc = built()
+    return travertine::i64_or(&doc, 0, "server.port", 0) == 8080 && travertine::string_eq(&doc, at_path(&doc, "server.tags.1"), "yes") &&
+        travertine::is_null(&doc, at_path(&doc, "server.proxy")) && travertine::array_len(&doc, at_path(&doc, "server.tags")) == 8
+}
+
+fn test_map_set_replaces_value() -> bool {
+    var doc = pdoc("a: 1\nb: 2")
+    let v = travertine::map_set_str(&mut doc, 0, "a", "x")
+    return travertine::map_len(&doc, 0) == 2 && travertine::string_eq(&doc, at_path(&doc, "a"), "x") && emits_doc(&doc, "a: x\nb: 2\n")
+}
+
+fn test_map_set_on_non_map() -> bool {
+    var doc = pdoc("[1]")
+    return travertine::map_set_i64(&mut doc, 0, "a", 1) == -1 && travertine::array_push_i64(&mut doc, 5, 1) == -1 &&
+        travertine::map_set_map(&mut doc, -1, "a") == -1
+}
+
+fn test_map_remove() -> bool {
+    var doc = pdoc("a: 1\nb: 2\nc: 3")
+    return travertine::map_remove(&mut doc, 0, "b") && !travertine::map_remove(&mut doc, 0, "b") && emits_doc(&doc, "a: 1\nc: 3\n")
+}
+
+fn test_array_remove() -> bool {
+    var doc = pdoc("[a, b, c]")
+    return travertine::array_remove(&mut doc, 0, 1) && !travertine::array_remove(&mut doc, 0, 2) &&
+        !travertine::array_remove(&mut doc, 0, -1) && emits_doc(&doc, "- a\n- c\n")
+}
+
+fn test_set_in_place_changes_aliases() -> bool {
+    var doc = pdoc("a: &x 1\nb: *x")
+    let a = at_path(&doc, "a")
+    let ok = travertine::set_str(&mut doc, a, "two")
+    return ok && travertine::string_eq(&doc, at_path(&doc, "b"), "two")
+}
+
+fn test_set_kinds_in_place() -> bool {
+    var doc = pdoc("[x, x, x, x, x, x, x]")
+    // Items are ids 1 to 7, after the root.
+    let ok = travertine::set_null(&mut doc, 1) && travertine::set_bool(&mut doc, 2, true) &&
+        travertine::set_i64(&mut doc, 3, 5) && travertine::set_f64(&mut doc, 4, 0.5) &&
+        travertine::set_array(&mut doc, 5) && travertine::set_map(&mut doc, 6)
+    var b: bytes = seq_new()
+    push(b, 'z')
+    let ok2 = travertine::set_string(&mut doc, 7, &b)
+    return ok && ok2 && emits_doc(&doc, "- null\n- true\n- 5\n- 0.5\n- []\n- {}\n- z\n") && !travertine::set_null(&mut doc, 99)
+}
+
+fn test_set_string_rejects_bad_utf8() -> bool {
+    var doc = travertine::new_document()
+    var b: bytes = seq_new()
+    push(b, 200)
+    return !travertine::set_string(&mut doc, 0, &b) && travertine::is_null(&doc, 0)
+}
+
+fn test_shared_node_gets_anchor() -> bool {
+    var doc = travertine::new_document()
+    let ok = travertine::set_map(&mut doc, 0)
+    let base = travertine::map_set_map(&mut doc, 0, "base")
+    let x = travertine::map_set_i64(&mut doc, base, "x", 1)
+    let a = travertine::map_set_node(&mut doc, 0, "copy", base)
+    let list = travertine::map_set_array(&mut doc, 0, "list")
+    let b = travertine::array_push_node(&mut doc, list, base)
+    return a == base && b == base && emits_doc(&doc, "base: &id001\n  x: 1\ncopy: *id001\nlist:\n  - *id001\n")
+}
+
+fn test_cycles_refused() -> bool {
+    var doc = travertine::new_document()
+    let ok = travertine::set_map(&mut doc, 0)
+    let a = travertine::map_set_array(&mut doc, 0, "a")
+    let b = travertine::array_push_map(&mut doc, a)
+    return travertine::map_set_node(&mut doc, b, "up", a) == -1 && travertine::array_push_node(&mut doc, a, a) == -1 &&
+        travertine::map_set_node(&mut doc, b, "root", 0) == -1 && travertine::array_push_node(&mut doc, a, 99) == -1
+}
+
+fn test_set_tag() -> bool {
+    var doc = travertine::new_document()
+    let ok = travertine::set_map(&mut doc, 0)
+    let p = travertine::map_set_map(&mut doc, 0, "p")
+    let x = travertine::map_set_i64(&mut doc, p, "x", 1)
+    let t = travertine::set_tag(&mut doc, p, "!point")
+    let b = travertine::map_set_str(&mut doc, 0, "b", "aGk=")
+    let t2 = travertine::set_tag(&mut doc, b, "!!binary")
+    let c = travertine::map_set_str(&mut doc, 0, "c", "v")
+    let t3 = travertine::set_tag(&mut doc, c, "tag:example.com,2024:v")
+    let bad = travertine::set_tag(&mut doc, c, "no tag")
+    return t && t2 && t3 && !bad && emits_doc(&doc, "p: !point\n  x: 1\nb: !!binary aGk=\nc: !<tag:example.com,2024:v> v\n") &&
+        rt_all(&doc, &travertine::parse_options())
+}
+
+fn test_set_tag_core_and_remove() -> bool {
+    var doc = pdoc("a: !x 1")
+    let a = at_path(&doc, "a")
+    let ok = travertine::set_tag(&mut doc, a, "")
+    var t: bytes = seq_new()
+    return ok && !travertine::tag_copy(&doc, a, &mut t) && travertine::set_tag(&mut doc, a, "!!str") && emits_doc(&doc, "a: '1'\n")
+}
+
+fn test_add_document() -> bool {
+    var doc = travertine::new_document()
+    let ok = travertine::set_i64(&mut doc, 0, 1)
+    let r = travertine::add_document(&mut doc)
+    let ok2 = travertine::set_str(&mut doc, r, "two")
+    return travertine::document_count(&doc) == 2 && emits_doc(&doc, "---\n1\n---\ntwo\n")
+}
+
+fn test_new_document_is_null() -> bool {
+    let doc = travertine::new_document()
+    return travertine::document_count(&doc) == 1 && travertine::is_null(&doc, 0) && emits_doc(&doc, "null\n")
+}
+
+// ---------------------------------------------------------------------------
+// Emitting
+// ---------------------------------------------------------------------------
+
+fn test_emit_quotes_strings_that_resolve() -> bool {
+    return emits("['true', 'null', '', '~', '12', '0x1F', '1.5', '.inf', 'yes', 'No', 'on', '<<', '2001-12-14', '1_000']",
+        "- 'true'\n- 'null'\n- ''\n- '~'\n- '12'\n- '0x1F'\n- '1.5'\n- '.inf'\n- 'yes'\n- 'No'\n- 'on'\n- '<<'\n- '2001-12-14'\n- '1_000'\n")
+}
+
+fn test_emit_quotes_indicators() -> bool {
+    return emits("['- a', '? b', ': c', '#d', '&e', '*f', '!g', '|h', '>i', '%j', '@k', '`l', '[m', '{n', ',o', '---', '...']",
+        "- '- a'\n- '? b'\n- ': c'\n- '#d'\n- '&e'\n- '*f'\n- '!g'\n- '|h'\n- '>i'\n- '%j'\n- '@k'\n- '`l'\n- '[m'\n- '{n'\n- ',o'\n- '---'\n- '...'\n")
+}
+
+fn test_emit_plain_when_safe() -> bool {
+    return emits("['a:b', 'c#d', '-e', 'f g', 'url: x', 'x #y', 'it''s', 'a,b']", "- a:b\n- c#d\n- -e\n- f g\n- 'url: x'\n- 'x #y'\n- it's\n- a,b\n")
+}
+
+fn test_emit_spaces_quoted() -> bool {
+    return emits("[' a', 'b ', \"\\tc\"]", "- ' a'\n- 'b '\n- '\tc'\n")
+}
+
+fn test_emit_double_quotes_control_chars() -> bool {
+    return emits("[\"a\\x01b\", \"\\e\", \"\\u2028\", \"\\x85\", \"\\uFEFF\", \"q\\\"\\\\\"]", "- \"a\\x01b\"\n- \"\\e\"\n- \"\\L\"\n- \"\\N\"\n- \"\\uFEFF\"\n- q\"\\\n")
+}
+
+fn test_emit_literal_blocks() -> bool {
+    return emits("a: \"x\\ny\\n\"\nb: \"x\\ny\"\nc: \"x\\n\\n\"\nd: \" x\\ny\"\ne: \"\\nx\"", "a: |\n  x\n  y\nb: |-\n  x\n  y\nc: |+\n  x\n\nd: |2-\n   x\n  y\ne: |2-\n\n  x\n")
+}
+
+fn test_emit_literal_in_sequence_and_root() -> bool {
+    return emits("- \"a\\nb\"\n- - \"c\\nd\\n\"", "- |-\n  a\n  b\n- - |\n    c\n    d\n") && emits("\"a\\nb\\n\"", "|\n  a\n  b\n")
+}
+
+fn test_emit_multiline_without_literal() -> bool {
+    var o = travertine::emit_options()
+    o.literal_strings = false
+    return emits_with("a: \"x\\ny\"", &o, "a: \"x\\ny\"\n")
+}
+
+fn test_emit_whitespace_only_multiline_quoted() -> bool {
+    return emits("a: \"\\n\\n\"\nb: \" \\n \"", "a: \"\\n\\n\"\nb: \" \\n \"\n")
+}
+
+fn test_emit_numbers() -> bool {
+    return emits("[1, -2, 0x10, 1.5, 1e300, -0.0, .inf, -.inf, .nan, 1e21, 123456789012345678901234567890]",
+        "- 1\n- -2\n- 16\n- 1.5\n- 1e300\n- -0.0\n- .inf\n- -.inf\n- .nan\n- 1e21\n- 123456789012345678901234567890\n")
+}
+
+fn test_emit_block_keys_with_colons() -> bool {
+    var o = travertine::emit_options()
+    o.flow = true
+    return emits("{'foo:bar': 1, 'a?b': 2, 'c: d': 3}", "foo:bar: 1\na?b: 2\n'c: d': 3\n") &&
+        emits_with("{'foo:bar': 1}", &o, "{'foo:bar': 1}\n")
+}
+
+fn test_emit_built_floats() -> bool {
+    var doc = travertine::new_document()
+    let ok = travertine::set_array(&mut doc, 0)
+    let a = travertine::array_push_f64(&mut doc, 0, 1.0)
+    let b = travertine::array_push_f64(&mut doc, 0, 0.1)
+    let c = travertine::array_push_f64(&mut doc, 0, -1.0 / 0.0)
+    let d = travertine::array_push_f64(&mut doc, 0, 0.0 / 0.0)
+    return emits_doc(&doc, "- 1.0\n- 0.1\n- -.inf\n- .nan\n") && rt_all(&doc, &travertine::parse_options())
+}
+
+fn test_emit_bools_and_nulls() -> bool {
+    return emits("[True, FALSE, ~, Null, !!null ]", "- true\n- false\n- null\n- null\n- null\n")
+}
+
+fn test_emit_nested_block() -> bool {
+    return emits("a: {b: {c: [1, [2, 3]]}}", "a:\n  b:\n    c:\n      - 1\n      - - 2\n        - 3\n")
+}
+
+fn test_emit_compact_maps_in_sequences() -> bool {
+    return emits("[{a: 1, b: 2}, {c: [x, y]}]", "- a: 1\n  b: 2\n- c:\n    - x\n    - 'y'\n")
+}
+
+fn test_emit_empty_collections() -> bool {
+    return emits("a: []\nb: {}\nc: [[], {}]", "a: []\nb: {}\nc:\n  - []\n  - {}\n")
+}
+
+fn test_emit_complex_keys() -> bool {
+    return emits("? [a, b]\n: 1\n? {c: d}\n: [2]", "? - a\n  - b\n: 1\n? c: d\n: - 2\n")
+}
+
+fn test_emit_non_string_keys() -> bool {
+    return emits("1: a\n~: b\ntrue: c\n'1.5': d\n\"x\\ny\": e", "1: a\nnull: b\ntrue: c\n'1.5': d\n\"x\\ny\": e\n")
+}
+
+fn test_emit_anchors_and_aliases() -> bool {
+    return emits("a: &x [1]\nb: *x\nc: &y s\nd: *y\ne: &unused 3", "a: &x\n  - 1\nb: *x\nc: &y s\nd: *y\ne: 3\n")
+}
+
+fn test_emit_alias_keys() -> bool {
+    return emits("- &k key\n- {*k : v}", "- &k key\n- *k : v\n")
+}
+
+fn test_emit_renames_clashing_anchors() -> bool {
+    return emits("- &a [1]\n- *a\n- &a [2]\n- *a", "- &a\n  - 1\n- *a\n- &id002\n  - 2\n- *id002\n")
+}
+
+fn test_emit_tags() -> bool {
+    return emits("- !point {x: 1}\n- !!binary aGk=\n- !local s\n- !!set {a: }\n- !!str 12\n- ! x",
+        "- !point\n  x: 1\n- !!binary aGk=\n- !local s\n- !!set\n  a: null\n- '12'\n- x\n")
+}
+
+fn test_emit_tag_and_anchor_together() -> bool {
+    return emits("a: &n !t {k: v}\nb: *n", "a: &n !t\n  k: v\nb: *n\n")
+}
+
+fn test_emit_flow_style() -> bool {
+    var o = travertine::emit_options()
+    o.flow = true
+    return emits_with("a: [1, {b: 'x, y'}]\nc: \"m\\nn\"\nd: {}", &o, "{a: [1, {b: 'x, y'}], c: \"m\\nn\", d: {}}\n")
+}
+
+fn test_emit_flow_quotes_flow_indicators() -> bool {
+    var o = travertine::emit_options()
+    o.flow = true
+    return emits_with("['a,b', 'c]', 'd:e', 'f:[g', 'h?i', '-j']", &o, "['a,b', 'c]', 'd:e', 'f:[g', 'h?i', -j]\n")
+}
+
+fn test_emit_indent_four_and_flat_sequences() -> bool {
+    var o = travertine::emit_options()
+    o.indent = 4
+    o.indent_sequences = false
+    return emits_with("a:\n  b: [1, 2]\n  c: {d: 1}", &o, "a:\n    b:\n    - 1\n    - 2\n    c:\n        d: 1\n")
+}
+
+fn test_emit_explicit_start() -> bool {
+    var o = travertine::emit_options()
+    o.explicit_start = true
+    return emits_with("a: 1", &o, "---\na: 1\n")
+}
+
+fn test_emit_multi_document() -> bool {
+    return emits("a: 1\n--- b\n---\n- c\n", "---\na: 1\n---\nb\n---\n- c\n")
+}
+
+fn test_emit_empty_stream() -> bool {
+    return emits("", "") && emits("# nothing\n", "")
+}
+
+fn test_emit_node_alone() -> bool {
+    let doc = pdoc("a: &s [1]\nb:\n  c: *s\n  d: *s")
+    var out: bytes = seq_new()
+    let o = travertine::emit_options()
+    match travertine::emit_node(&doc, at_path(&doc, "b"), &o, &mut out) {
+        Ok(x) => { }
+        Err(e) => { return false }
+    }
+    var bad: bytes = seq_new()
+    match travertine::emit_node(&doc, 99, &o, &mut bad) {
+        Ok(x) => { return false }
+        Err(e) => { }
+    }
+    return std::bytes_eq_str(&out, "c: &s\n  - 1\nd: *s\n")
+}
+
+fn test_emit_too_deep_built_document() -> bool {
+    var doc = travertine::new_document()
+    let ok = travertine::set_array(&mut doc, 0)
+    var cur = 0
+    for i in 0..1100 {
+        cur = travertine::array_push_array(&mut doc, cur)
+    }
+    var out: bytes = seq_new()
+    match travertine::emit(&doc, &mut out) {
+        Ok(x) => { return false }
+        Err(e) => {
+            match e {
+                TooDeep => { }
+                _ => { return false }
+            }
+        }
+    }
+    var js: bytes = seq_new()
+    match travertine::to_json(&doc, 0, &mut js) {
+        Ok(x) => { return false }
+        Err(e) => { return true }
+    }
+}
+
+fn test_emit_unicode_plain() -> bool {
+    return emits("- héllo wörld\n- 日本\n- \"😀\"", "- héllo wörld\n- 日本\n- 😀\n")
+}
+
+fn test_emit_round_trips_spec_like_document() -> bool {
+    return rt("%YAML 1.2\n---\nanchors:\n  base: &b {x: 1, 'y': [a, b]}\n  copy: *b\nstrings:\n  - |\n    two\n    lines\n  - >-\n    folded\n    text\n  - \"tab\\there\"\n  - 'single ''q'''\n? [complex, key]\n: value\n...\n--- !!str second\n")
+}
+
+// ---------------------------------------------------------------------------
+// Property test: random documents survive emit and parse
+// ---------------------------------------------------------------------------
+
+struct Rng {
+    s: i64,
+}
+
+fn next(r: &mut Rng) -> i32 {
+    // xorshift64; the shifts are masked so that `>>` acts as a logical shift.
+    var x = r.s
+    x = x ^ (x << 13)
+    x = x ^ ((x >> 7) & 144115188075855871)
+    x = x ^ (x << 17)
+    r.s = x
+    var v = (x >> 33) & 1073741823
+    return v as i32
+}
+
+fn below(r: &mut Rng, n: i32) -> i32 {
+    return next(r) % n
+}
+
+// Pieces chosen to stress quoting, folding and resolution.
+fn piece(r: &mut Rng, out: &mut bytes) {
+    let k = below(r, 40)
+    if k == 0 { std::append_str(out, " ") return }
+    if k == 1 { std::append_str(out, "\n") return }
+    if k == 2 { std::append_str(out, ": ") return }
+    if k == 3 { std::append_str(out, " #") return }
+    if k == 4 { std::append_str(out, "'") return }
+    if k == 5 { std::append_str(out, "\"") return }
+    if k == 6 { std::append_str(out, "\\") return }
+    if k == 7 { std::append_str(out, "\t") return }
+    if k == 8 { std::append_str(out, "-") return }
+    if k == 9 { std::append_str(out, "true") return }
+    if k == 10 { std::append_str(out, "null") return }
+    if k == 11 { std::append_str(out, "0x1F") return }
+    if k == 12 { std::append_str(out, "1.5") return }
+    if k == 13 { std::append_str(out, "---") return }
+    if k == 14 { std::append_str(out, "[") return }
+    if k == 15 { std::append_str(out, "}") return }
+    if k == 16 { std::append_str(out, ",") return }
+    if k == 17 { std::append_str(out, "é") return }
+    if k == 18 { std::append_str(out, "日本") return }
+    if k == 19 { std::append_str(out, "\x01") return }
+    if k == 20 { std::append_str(out, "\r") return }
+    if k == 21 { std::append_str(out, "\xc2\x85") return }
+    if k == 22 { std::append_str(out, "\xe2\x80\xa8") return }
+    if k == 23 { std::append_str(out, "&a") return }
+    if k == 24 { std::append_str(out, "*b") return }
+    if k == 25 { std::append_str(out, "!") return }
+    if k == 26 { std::append_str(out, "|") return }
+    if k == 27 { std::append_str(out, ">") return }
+    if k == 28 { std::append_str(out, "%") return }
+    if k == 29 { std::append_str(out, "?") return }
+    if k == 30 { std::append_str(out, "  ") return }
+    if k == 31 { std::append_str(out, "\n\n") return }
+    if k == 32 { std::append_str(out, "yes") return }
+    if k == 33 { std::append_str(out, "~") return }
+    if k == 34 { std::append_str(out, "<<") return }
+    if k == 35 { std::append_str(out, "😀") return }
+    if k == 36 { std::append_str(out, "\x00") return }
+    if k == 37 { std::append_str(out, "\xef\xbb\xbf") return }
+    std::append_str(out, "word")
+}
+
+fn rand_text(r: &mut Rng) -> bytes {
+    var t: bytes = seq_new()
+    let n = below(r, 5)
+    for i in 0..n {
+        piece(r, &mut t)
+    }
+    return t
+}
+
+// Fills node `id` (already in the document) with a random value.
+fn fill(r: &mut Rng, doc: &mut Document, id: i32, depth: i32, made: &mut [i32]) {
+    push(made, id)
+    var k = below(r, 12)
+    if depth > 4 {
+        k = k % 6
+    }
+    if k == 0 {
+        let ok = travertine::set_null(doc, id)
+    } else {
+        if k == 1 {
+            let ok = travertine::set_bool(doc, id, below(r, 2) == 1)
+        } else {
+            if k == 2 {
+                let v = (next(r) as i64) * (next(r) as i64) - 400000000000000000
+                let ok = travertine::set_i64(doc, id, v)
+            } else {
+                if k == 3 {
+                    let v = (next(r) as f64) / 1024.0 - 300000.0
+                    let ok = travertine::set_f64(doc, id, v)
+                } else {
+                    if k <= 5 {
+                        let t = rand_text(r)
+                        let ok = travertine::set_string(doc, id, &t)
+                        if below(r, 8) == 0 {
+                            let tg = travertine::set_tag(doc, id, "!custom")
+                        }
+                    } else {
+                        if k <= 8 {
+                            let ok = travertine::set_array(doc, id)
+                            let n = below(r, 4)
+                            for i in 0..n {
+                                if below(r, 6) == 0 && len(made) > 0 {
+                                    let pick = made[below(r, len(made))]
+                                    let s = travertine::array_push_node(doc, id, pick)
+                                } else {
+                                    let c = travertine::array_push_null(doc, id)
+                                    fill(r, doc, c, depth + 1, made)
+                                }
+                            }
+                        } else {
+                            let ok = travertine::set_map(doc, id)
+                            let n = below(r, 4)
+                            for i in 0..n {
+                                let key = rand_text(r)
+                                let ks = std::try_to_str(key)
+                                match ks {
+                                    Ok(kstr) => {
+                                        if travertine::get(doc, id, &kstr) < 0 {
+                                            if below(r, 6) == 0 && len(made) > 0 {
+                                                let pick = made[below(r, len(made))]
+                                                let s = travertine::map_set_node(doc, id, &kstr, pick)
+                                            } else {
+                                                let c = travertine::map_set_null(doc, id, &kstr)
+                                                fill(r, doc, c, depth + 1, made)
+                                            }
+                                        }
+                                    }
+                                    Err(b) => { }
+                                }
+                            }
+                            if below(r, 10) == 0 {
+                                let tg = travertine::set_tag(doc, id, "tag:example.com,2024:m")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn random_docs(seed: i64, count: i32) -> bool {
+    var r = Rng { s: seed }
+    var po = travertine::parse_options()
+    po.duplicate_keys = Duplicates::KeepAll
+    for i in 0..count {
+        var doc = travertine::new_document()
+        var made: [i32] = seq_new()
+        fill(&mut r, &mut doc, 0, 0, &mut made)
+        if below(&mut r, 4) == 0 {
+            let d2 = travertine::add_document(&mut doc)
+            var made2: [i32] = seq_new()
+            fill(&mut r, &mut doc, d2, 0, &mut made2)
+        }
+        if !rt_all(&doc, &po) {
+            return false
+        }
+    }
+    return true
+}
+
+fn test_property_round_trip_seed_1() -> bool {
+    return random_docs(1, 300)
+}
+
+fn test_property_round_trip_seed_2() -> bool {
+    return random_docs(987654321, 300)
+}
+
+fn test_property_round_trip_seed_3() -> bool {
+    return random_docs(42424242424242, 300)
+}
+
+fn test_property_round_trip_seed_4() -> bool {
+    return random_docs(7, 300)
+}
+
+// Random keys of every kind, including collections, through a parsed text.
+fn test_property_complex_keys_round_trip() -> bool {
+    return rt("? [a, {b: c}]\n: 1\n? {x: [y]}\n: 2\n1: int\n1.5: float\n~: null\ntrue: bool\n'': empty\n\"multi\\nline\": v\n? |\n  block\n  key\n: w\n")
+}
+
+fn test_property_anchors_on_keys_round_trip() -> bool {
+    return rt("- &k [a]\n- {*k : 1}\n- &s scalar\n- {*s : *k}\n")
+}
+
+// ---------------------------------------------------------------------------
+// Robustness: truncation and corruption never trap
+// ---------------------------------------------------------------------------
+
+fn test_torture_block_document() -> bool {
+    let t = std::bytes_from_str("%YAML 1.2\n%TAG !e! tag:e.com:\n--- !e!m\na: &x [1, 'q''s', \"d\\x41\\u00e9\"]\nb: *x\n? c\n: |+2\n   lit\n\nd: >-\n folded\n text\n- not ok\n...\n")
+    return torture(&t) > 1000
+}
+
+fn test_torture_flow_document() -> bool {
+    let t = std::bytes_from_str("{a: [b, {c: d}, ? e : f], \"g\": !!int 3, h: &y *z, [i]: j,\n k: 'l\n m' } # c\n")
+    return torture(&t) > 1000
+}
+
+fn test_torture_compact_document() -> bool {
+    let t = std::bytes_from_str("- - a\n  - b: c\n    d:\n    - e\n- ? f\n  : g\n-\tx\n- !!binary aGk=\n")
+    return torture(&t) > 1000
+}
+
+fn test_torture_merge_document() -> bool {
+    let t = std::bytes_from_str("a: &a {x: 1}\nb: &b [*a, {y: 2}]\nc:\n  <<: *b\n  <<: *a\n  z: 3\n")
+    var o = travertine::parse_options()
+    o.merge_keys = true
+    var n = 0
+    for cut in 0..len(t) + 1 {
+        var u: bytes = seq_new()
+        std::append_byte_slice(&mut u, t[0:cut])
+        match travertine::parse_with(&u, &o) {
+            Ok(doc) => { n += 1 }
+            Err(e) => { n += 1 }
+        }
+    }
+    return n == len(t) + 1 && torture(&t) > 1000
+}
+
+fn test_random_bytes_never_trap() -> bool {
+    var r = Rng { s: 99 }
+    let alphabet = std::bytes_from_str("ab :-?[]{},#&*!|>'\"%@`\n\t\\.~0x1e+")
+    for i in 0..3000 {
+        var t: bytes = seq_new()
+        let n = below(&mut r, 40)
+        for j in 0..n {
+            push(t, alphabet[below(&mut r, len(alphabet))])
+        }
+        match travertine::parse(&t) {
+            Ok(doc) => {
+                var po = travertine::parse_options()
+                po.duplicate_keys = Duplicates::KeepAll
+                if !rt_all(&doc, &po) {
+                    print(&t)
+                    return false
+                }
+            }
+            Err(e) => { }
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// yaml-test-suite cases
+//
+// Generated by gensuite.py from the yaml-test-suite inputs embedded in
+// tree-sitter-yaml's corpus/spec.txt (318 cases). The reference event
+// streams come from the `yaml` package 2.9.0 for Node.js, which passes the
+// yaml-test-suite. Each title is the suite's.
+// ---------------------------------------------------------------------------
+
+// A valid case: the exact reference events, an emit/parse round trip in
+// every style, and a parse of every prefix without a trap.
+fn suite_valid(text: &str, events: &str) -> bool {
+    if !events_is(text, events) {
+        return false
+    }
+    let b = std::bytes_from_str(text)
+    for cut in 0..len(b) + 1 {
+        match travertine::parse(b[0:cut]) {
+            Ok(doc) => { }
+            Err(e) => { }
+        }
+    }
+    return rt(text)
+}
+
+// A valid case the reference implementation rejects: it must parse and round-trip.
+fn suite_valid_no_reference(text: &str) -> bool {
+    return rt(text)
+}
+
+// An invalid case: both the parser and the event stream must reject it.
+fn suite_invalid(text: &str) -> bool {
+    let b = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    var ev_rejects = false
+    match travertine::append_events(&b, &mut out) {
+        Ok(x) => { }
+        Err(e) => { ev_rejects = true }
+    }
+    match travertine::parse(&b) {
+        Ok(doc) => {
+            print("accepted an invalid case")
+            return false
+        }
+        Err(e) => { return ev_rejects }
+    }
+}
+
+// Aliases in Block Sequence
+fn test_suite_001_aliases_in_block_sequence() -> bool {
+    return suite_valid("- &a a\n- &b b\n- *a\n- *b\n", "+STR\n+DOC\n+SEQ\n=VAL &a :a\n=VAL &b :b\n=ALI *a\n=ALI *b\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Aliases in Explicit Block Mapping
+fn test_suite_002_aliases_in_explicit_block_mapping() -> bool {
+    return suite_valid("? &a a\n: &b b\n: *a\n", "+STR\n+DOC\n+MAP\n=VAL &a :a\n=VAL &b :b\n=VAL :\n=ALI *a\n-MAP\n-DOC\n-STR\n")
+}
+
+// Aliases in Flow Objects
+fn test_suite_003_aliases_in_flow_objects() -> bool {
+    return suite_valid("{ &a [a, &b b]: *b, *a : [c, *b, d]}\n", "+STR\n+DOC\n+MAP {}\n+SEQ [] &a\n=VAL :a\n=VAL &b :b\n-SEQ\n=ALI *b\n=ALI *a\n+SEQ []\n=VAL :c\n=ALI *b\n=VAL :d\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Aliases in Implicit Block Mapping
+fn test_suite_004_aliases_in_implicit_block_mapping() -> bool {
+    return suite_valid("&a a: &b b\n*a : *b\n", "+STR\n+DOC\n+MAP\n=VAL &a :a\n=VAL &b :b\n=ALI *a\n=ALI *b\n-MAP\n-DOC\n-STR\n")
+}
+
+// Allowed characters in alias
+fn test_suite_005_allowed_characters_in_alias() -> bool {
+    return suite_valid("a: &:@*!$\"<foo>: scalar a\nb: *:@*!$\"<foo>:\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL &:@*!$\"<foo>: :scalar a\n=VAL :b\n=ALI *:@*!$\"<foo>:\n-MAP\n-DOC\n-STR\n")
+}
+
+// Allowed characters in keys
+fn test_suite_006_allowed_characters_in_keys() -> bool {
+    return suite_valid("a!\"#$%&'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~: safe\n?foo: safe question mark\n:foo: safe colon\n-foo: safe dash\nthis is#not: a comment\n", "+STR\n+DOC\n+MAP\n=VAL :a!\"#$%&'()*+,-./09:;<=>?@AZ[\\\\]^_`az{|}~\n=VAL :safe\n=VAL :?foo\n=VAL :safe question mark\n=VAL ::foo\n=VAL :safe colon\n=VAL :-foo\n=VAL :safe dash\n=VAL :this is#not\n=VAL :a comment\n-MAP\n-DOC\n-STR\n")
+}
+
+// Allowed characters in plain scalars
+fn test_suite_007_allowed_characters_in_plain_scalars() -> bool {
+    return suite_valid("safe: a!\"#$%&'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~\n     !\"#$%&'()*+,-./09:;<=>?@AZ[\\]^_`az{|}~\nsafe question mark: ?foo\nsafe colon: :foo\nsafe dash: -foo\n", "+STR\n+DOC\n+MAP\n=VAL :safe\n=VAL :a!\"#$%&'()*+,-./09:;<=>?@AZ[\\\\]^_`az{|}~ !\"#$%&'()*+,-./09:;<=>?@AZ[\\\\]^_`az{|}~\n=VAL :safe question mark\n=VAL :?foo\n=VAL :safe colon\n=VAL ::foo\n=VAL :safe dash\n=VAL :-foo\n-MAP\n-DOC\n-STR\n")
+}
+
+// Allowed characters in quoted mapping key
+fn test_suite_008_allowed_characters_in_quoted_mapping_key() -> bool {
+    return suite_valid("\"foo\\nbar:baz\\tx \\\\$%^&*()x\": 23\n'x\\ny:z\\tx $%^&*()x': 24\n", "+STR\n+DOC\n+MAP\n=VAL \"foo\\nbar:baz\\tx \\\\$%^&*()x\n=VAL :23\n=VAL 'x\\\\ny:z\\\\tx $%^&*()x\n=VAL :24\n-MAP\n-DOC\n-STR\n")
+}
+
+// Anchor and alias as mapping key [INVALID]
+fn test_suite_009_anchor_and_alias_as_mapping_key() -> bool {
+    return suite_invalid("key1: &alias value1\n&b *alias : value2\n")
+}
+
+// Anchor before sequence entry on same line [INVALID]
+fn test_suite_010_anchor_before_sequence_entry_on_same_line() -> bool {
+    return suite_invalid("&anchor - sequence entry\n")
+}
+
+// Anchor before zero indented sequence
+fn test_suite_011_anchor_before_zero_indented_sequence() -> bool {
+    return suite_valid("---\nseq:\n &anchor\n- a\n- b\n", "+STR\n+DOC ---\n+MAP\n=VAL :seq\n+SEQ &anchor\n=VAL :a\n=VAL :b\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Anchor for empty node
+fn test_suite_012_anchor_for_empty_node() -> bool {
+    return suite_valid("---\na: &anchor\nb: *anchor\n", "+STR\n+DOC ---\n+MAP\n=VAL :a\n=VAL &anchor :\n=VAL :b\n=ALI *anchor\n-MAP\n-DOC\n-STR\n")
+}
+
+// Anchor plus Alias [INVALID]
+fn test_suite_013_anchor_plus_alias() -> bool {
+    return suite_invalid("key1: &a value\nkey2: &b *a\n")
+}
+
+// Anchor with colon in the middle
+fn test_suite_014_anchor_with_colon_in_the_middle() -> bool {
+    return suite_valid("---\nkey: &an:chor value\n", "+STR\n+DOC ---\n+MAP\n=VAL :key\n=VAL &an:chor :value\n-MAP\n-DOC\n-STR\n")
+}
+
+// Anchor with unicode character
+fn test_suite_015_anchor_with_unicode_character() -> bool {
+    return suite_valid("---\n- &😁 unicode anchor\n", "+STR\n+DOC ---\n+SEQ\n=VAL &😁 :unicode anchor\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Anchors and Tags
+fn test_suite_016_anchors_and_tags() -> bool {
+    return suite_valid(" - &a !!str a\n - !!int 2\n - !!int &c 4\n - &d d\n", "+STR\n+DOC\n+SEQ\n=VAL &a <tag:yaml.org,2002:str> :a\n=VAL <tag:yaml.org,2002:int> :2\n=VAL &c <tag:yaml.org,2002:int> :4\n=VAL &d :d\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Anchors in Mapping
+fn test_suite_017_anchors_in_mapping() -> bool {
+    return suite_valid("&a a: b\nc: &d d\n", "+STR\n+DOC\n+MAP\n=VAL &a :a\n=VAL :b\n=VAL :c\n=VAL &d :d\n-MAP\n-DOC\n-STR\n")
+}
+
+// Anchors on Empty Scalars
+fn test_suite_018_anchors_on_empty_scalars() -> bool {
+    return suite_valid("- &a\n- a\n-\n  &a : a\n  b: &b\n-\n  &c : &a\n-\n  ? &d\n-\n  ? &e\n  : &a\n", "+STR\n+DOC\n+SEQ\n=VAL &a :\n=VAL :a\n+MAP\n=VAL &a :\n=VAL :a\n=VAL :b\n=VAL &b :\n-MAP\n+MAP\n=VAL &c :\n=VAL &a :\n-MAP\n+MAP\n=VAL &d :\n=VAL :\n-MAP\n+MAP\n=VAL &e :\n=VAL &a :\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Anchors With Colon in Name
+fn test_suite_019_anchors_with_colon_in_name() -> bool {
+    return suite_valid("&a: key: &a value\nfoo:\n  *a:\n", "+STR\n+DOC\n+MAP\n=VAL &a: :key\n=VAL &a :value\n=VAL :foo\n=ALI *a:\n-MAP\n-DOC\n-STR\n")
+}
+
+// Backslashes in singlequotes
+fn test_suite_020_backslashes_in_singlequotes() -> bool {
+    return suite_valid("'foo: bar\\': baz'\n", "+STR\n+DOC\n+MAP\n=VAL 'foo: bar\\\\\n=VAL :baz'\n-MAP\n-DOC\n-STR\n")
+}
+
+// Bad indentation in mapping (2) [INVALID]
+fn test_suite_021_bad_indentation_in_mapping_2() -> bool {
+    return suite_invalid("map:\n  key1: \"quoted1\"\n   key2: \"bad indentation\"\n")
+}
+
+// Bad indentation in mapping [INVALID]
+fn test_suite_022_bad_indentation_in_mapping() -> bool {
+    return suite_invalid("map:\n  key1: \"quoted1\"\n key2: \"bad indentation\"\n")
+}
+
+// Bare document after document end marker
+fn test_suite_023_bare_document_after_document_end_marker() -> bool {
+    return suite_valid("---\nscalar1\n...\nkey: value\n", "+STR\n+DOC ---\n=VAL :scalar1\n-DOC ...\n+DOC\n+MAP\n=VAL :key\n=VAL :value\n-MAP\n-DOC\n-STR\n")
+}
+
+// Blank lines
+fn test_suite_024_blank_lines() -> bool {
+    return suite_valid("foo: 1\n\nbar: 2\n    \ntext: |\n  a\n    \n  b\n\n  c\n \n  d\n", "+STR\n+DOC\n+MAP\n=VAL :foo\n=VAL :1\n=VAL :bar\n=VAL :2\n=VAL :text\n=VAL |a\\n  \\nb\\n\\nc\\n\\nd\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Block Mapping with Missing Keys
+fn test_suite_025_block_mapping_with_missing_keys() -> bool {
+    return suite_valid_no_reference(": a\n: b\n")
+}
+
+// Block Mapping with Missing Values
+fn test_suite_026_block_mapping_with_missing_values() -> bool {
+    return suite_valid("? a\n? b\nc:\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL :\n=VAL :b\n=VAL :\n=VAL :c\n=VAL :\n-MAP\n-DOC\n-STR\n")
+}
+
+// Block Mapping with Multiline Scalars
+fn test_suite_027_block_mapping_with_multiline_scalars() -> bool {
+    return suite_valid("? a\n  true\n: null\n  d\n? e\n  42\n", "+STR\n+DOC\n+MAP\n=VAL :a true\n=VAL :null d\n=VAL :e 42\n=VAL :\n-MAP\n-DOC\n-STR\n")
+}
+
+// Block Mappings in Block Sequence
+fn test_suite_028_block_mappings_in_block_sequence() -> bool {
+    return suite_valid(" - key: value\n   key2: value2\n -\n   key3: value3\n", "+STR\n+DOC\n+SEQ\n+MAP\n=VAL :key\n=VAL :value\n=VAL :key2\n=VAL :value2\n-MAP\n+MAP\n=VAL :key3\n=VAL :value3\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Block scalar indicator order
+fn test_suite_029_block_scalar_indicator_order() -> bool {
+    return suite_valid("- |2-\n  explicit indent and chomp\n- |-2\n  chomp and explicit indent\n", "+STR\n+DOC\n+SEQ\n=VAL |explicit indent and chomp\n=VAL |chomp and explicit indent\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Block Scalar Keep
+fn test_suite_030_block_scalar_keep() -> bool {
+    return suite_valid("--- |+\n ab\n \n  \n...\n", "+STR\n+DOC ---\n=VAL |ab\\n\\n \\n\n-DOC ...\n-STR\n")
+}
+
+// Block Scalar Strip
+fn test_suite_031_block_scalar_strip() -> bool {
+    return suite_valid("|-\n ab\n \n \n...\n", "+STR\n+DOC\n=VAL |ab\n-DOC ...\n-STR\n")
+}
+
+// Block Scalar Strip [1.3]
+fn test_suite_032_block_scalar_strip_1_3() -> bool {
+    return suite_valid("--- |-\n ab\n \n \n...\n", "+STR\n+DOC ---\n=VAL |ab\n-DOC ...\n-STR\n")
+}
+
+// Block scalar with spaces only
+fn test_suite_033_block_scalar_with_spaces_only() -> bool {
+    return suite_valid_no_reference("empty block scalar: >\n \n  \n   \n # comment\n")
+}
+
+// Block scalar with wrong indented line after spaces only [INVALID]
+fn test_suite_034_block_scalar_with_wrong_indented_line_after_spac() -> bool {
+    return suite_invalid("block scalar: >\n \n  \n   \n invalid\n")
+}
+
+// Block Sequence in Block Mapping
+fn test_suite_035_block_sequence_in_block_mapping() -> bool {
+    return suite_valid("key:\n - item1\n - item2\n", "+STR\n+DOC\n+MAP\n=VAL :key\n+SEQ\n=VAL :item1\n=VAL :item2\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Block Sequence in Block Sequence
+fn test_suite_036_block_sequence_in_block_sequence() -> bool {
+    return suite_valid("- - s1_i1\n  - s1_i2\n- s2\n", "+STR\n+DOC\n+SEQ\n+SEQ\n=VAL :s1_i1\n=VAL :s1_i2\n-SEQ\n=VAL :s2\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Block Submapping
+fn test_suite_037_block_submapping() -> bool {
+    return suite_valid("foo:\n  bar: 1\nbaz: 2\n", "+STR\n+DOC\n+MAP\n=VAL :foo\n+MAP\n=VAL :bar\n=VAL :1\n-MAP\n=VAL :baz\n=VAL :2\n-MAP\n-DOC\n-STR\n")
+}
+
+// Colon and adjacent value after comment on next line
+fn test_suite_038_colon_and_adjacent_value_after_comment_on_next_l() -> bool {
+    return suite_valid("---\n{ \"foo\" # comment\n  :bar }\n", "+STR\n+DOC ---\n+MAP {}\n=VAL \"foo\n=VAL :bar\n-MAP\n-DOC\n-STR\n")
+}
+
+// Colon and adjacent value on next line
+fn test_suite_039_colon_and_adjacent_value_on_next_line() -> bool {
+    return suite_valid("---\n{ \"foo\"\n  :bar }\n", "+STR\n+DOC ---\n+MAP {}\n=VAL \"foo\n=VAL :bar\n-MAP\n-DOC\n-STR\n")
+}
+
+// Colon followed by comma
+fn test_suite_040_colon_followed_by_comma() -> bool {
+    return suite_valid("---\n- :,\n", "+STR\n+DOC ---\n+SEQ\n=VAL ::,\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Colon in Double Quoted String
+fn test_suite_041_colon_in_double_quoted_string() -> bool {
+    return suite_valid("\"foo: bar\\\": baz\"\n", "+STR\n+DOC\n=VAL \"foo: bar\": baz\n-DOC\n-STR\n")
+}
+
+// Comment and document-end marker
+fn test_suite_042_comment_and_document_end_marker() -> bool {
+    return suite_valid("# comment\n...\n", "+STR\n-STR\n")
+}
+
+// Comment between plain scalar lines [INVALID]
+fn test_suite_043_comment_between_plain_scalar_lines() -> bool {
+    return suite_invalid("word1  # comment\nword2\n")
+}
+
+// Comment in flow sequence before comma
+fn test_suite_044_comment_in_flow_sequence_before_comma() -> bool {
+    return suite_valid("---\n[ word1\n# comment\n, word2]\n", "+STR\n+DOC ---\n+SEQ []\n=VAL :word1\n=VAL :word2\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Comment in plain multiline value [INVALID]
+fn test_suite_045_comment_in_plain_multiline_value() -> bool {
+    return suite_invalid("key: word1\n#  xxx\n  word2\n")
+}
+
+// Comment that looks like a mapping key [INVALID]
+fn test_suite_046_comment_that_looks_like_a_mapping_key() -> bool {
+    return suite_invalid("key: value\nthis is #not a: key\n")
+}
+
+// Comment without whitespace after block scalar indicator [INVALID]
+fn test_suite_047_comment_without_whitespace_after_block_scalar_in() -> bool {
+    return suite_invalid("block: ># comment\n  scalar\n")
+}
+
+// Comment without whitespace after doublequoted scalar [INVALID]
+fn test_suite_048_comment_without_whitespace_after_doublequoted_sc() -> bool {
+    return suite_invalid("key: \"value\"# invalid comment\n")
+}
+
+// Construct Binary
+fn test_suite_049_construct_binary() -> bool {
+    return suite_valid("canonical: !!binary \"\\\n R0lGODlhDAAMAIQAAP//9/X17unp5WZmZgAAAOfn515eXvPz7Y6OjuDg4J+fn5\\\n OTk6enp56enmlpaWNjY6Ojo4SEhP/++f/++f/++f/++f/++f/++f/++f/++f/+\\\n +f/++f/++f/++f/++f/++SH+Dk1hZGUgd2l0aCBHSU1QACwAAAAADAAMAAAFLC\\\n AgjoEwnuNAFOhpEMTRiggcz4BNJHrv/zCFcLiwMWYNG84BwwEeECcgggoBADs=\"\ngeneric: !!binary |\n R0lGODlhDAAMAIQAAP//9/X17unp5WZmZgAAAOfn515eXvPz7Y6OjuDg4J+fn5\n OTk6enp56enmlpaWNjY6Ojo4SEhP/++f/++f/++f/++f/++f/++f/++f/++f/+\n +f/++f/++f/++f/++f/++SH+Dk1hZGUgd2l0aCBHSU1QACwAAAAADAAMAAAFLC\n AgjoEwnuNAFOhpEMTRiggcz4BNJHrv/zCFcLiwMWYNG84BwwEeECcgggoBADs=\ndescription:\n The binary value above is a tiny arrow encoded as a gif image.\n", "+STR\n+DOC\n+MAP\n=VAL :canonical\n=VAL <tag:yaml.org,2002:binary> \"R0lGODlhDAAMAIQAAP//9/X17unp5WZmZgAAAOfn515eXvPz7Y6OjuDg4J+fn5OTk6enp56enmlpaWNjY6Ojo4SEhP/++f/++f/++f/++f/++f/++f/++f/++f/++f/++f/++f/++f/++f/++SH+Dk1hZGUgd2l0aCBHSU1QACwAAAAADAAMAAAFLCAgjoEwnuNAFOhpEMTRiggcz4BNJHrv/zCFcLiwMWYNG84BwwEeECcgggoBADs=\n=VAL :generic\n=VAL <tag:yaml.org,2002:binary> |R0lGODlhDAAMAIQAAP//9/X17unp5WZmZgAAAOfn515eXvPz7Y6OjuDg4J+fn5\\nOTk6enp56enmlpaWNjY6Ojo4SEhP/++f/++f/++f/++f/++f/++f/++f/++f/+\\n+f/++f/++f/++f/++f/++SH+Dk1hZGUgd2l0aCBHSU1QACwAAAAADAAMAAAFLC\\nAgjoEwnuNAFOhpEMTRiggcz4BNJHrv/zCFcLiwMWYNG84BwwEeECcgggoBADs=\\n\n=VAL :description\n=VAL :The binary value above is a tiny arrow encoded as a gif image.\n-MAP\n-DOC\n-STR\n")
+}
+
+// Directive without document [INVALID]
+fn test_suite_050_directive_without_document() -> bool {
+    return suite_invalid("%YAML 1.2\n...\n")
+}
+
+// Document start on last line
+fn test_suite_051_document_start_on_last_line() -> bool {
+    return suite_valid("---\na: b\n---\n", "+STR\n+DOC ---\n+MAP\n=VAL :a\n=VAL :b\n-MAP\n-DOC\n+DOC ---\n=VAL :\n-DOC\n-STR\n")
+}
+
+// Document with footer
+fn test_suite_052_document_with_footer() -> bool {
+    return suite_valid("aaa: bbb\n...\n", "+STR\n+DOC\n+MAP\n=VAL :aaa\n=VAL :bbb\n-MAP\n-DOC ...\n-STR\n")
+}
+
+// Document-end marker
+fn test_suite_053_document_end_marker() -> bool {
+    return suite_valid("...\n", "+STR\n-STR\n")
+}
+
+// Double quoted scalar with escaped single quote [INVALID]
+fn test_suite_054_double_quoted_scalar_with_escaped_single_quote() -> bool {
+    return suite_invalid("---\ndouble: \"quoted \\' scalar\"\n")
+}
+
+// Double quoted string without closing quote [INVALID]
+fn test_suite_055_double_quoted_string_without_closing_quote() -> bool {
+    return suite_invalid("---\nkey: \"missing closing quote\n")
+}
+
+// Doublequoted scalar starting with a tab
+fn test_suite_056_doublequoted_scalar_starting_with_a_tab() -> bool {
+    return suite_valid("---\ntab: \"\\tstring\"\n", "+STR\n+DOC ---\n+MAP\n=VAL :tab\n=VAL \"\\tstring\n-MAP\n-DOC\n-STR\n")
+}
+
+// Duplicate YAML directive
+// The corpus marks this valid, but two %YAML directives for one document are an error (spec 6.8.1; yaml-test-suite SF5V).
+fn test_suite_057_duplicate_yaml_directive() -> bool {
+    return suite_invalid("%YAML 1.2\n%YAML 1.2\n---\n")
+}
+
+// Empty flow collections
+fn test_suite_058_empty_flow_collections() -> bool {
+    return suite_valid("---\nnested sequences:\n- - - []\n- - - {}\nkey1: []\nkey2: {}\n", "+STR\n+DOC ---\n+MAP\n=VAL :nested sequences\n+SEQ\n+SEQ\n+SEQ\n+SEQ []\n-SEQ\n-SEQ\n-SEQ\n+SEQ\n+SEQ\n+MAP {}\n-MAP\n-SEQ\n-SEQ\n-SEQ\n=VAL :key1\n+SEQ []\n-SEQ\n=VAL :key2\n+MAP {}\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Empty Lines at End of Document
+fn test_suite_059_empty_lines_at_end_of_document() -> bool {
+    return suite_valid(":\n\n\n\n", "+STR\n+DOC\n+MAP\n=VAL :\n=VAL :\n-MAP\n-DOC\n-STR\n")
+}
+
+// Empty Lines Between Mapping Elements
+fn test_suite_060_empty_lines_between_mapping_elements() -> bool {
+    return suite_valid("1: 2\n\n\n3: 4\n", "+STR\n+DOC\n+MAP\n=VAL :1\n=VAL :2\n=VAL :3\n=VAL :4\n-MAP\n-DOC\n-STR\n")
+}
+
+// Empty Stream
+fn test_suite_061_empty_stream() -> bool {
+    return suite_valid("", "+STR\n-STR\n")
+}
+
+// Escaped slash in double quotes
+fn test_suite_062_escaped_slash_in_double_quotes() -> bool {
+    return suite_valid("escaped slash: \"a\\/b\"\n", "+STR\n+DOC\n+MAP\n=VAL :escaped slash\n=VAL \"a/b\n-MAP\n-DOC\n-STR\n")
+}
+
+// Explicit key and value seperated by comment
+fn test_suite_063_explicit_key_and_value_seperated_by_comment() -> bool {
+    return suite_valid("---\n? key\n# comment\n: value\n", "+STR\n+DOC ---\n+MAP\n=VAL :key\n=VAL :value\n-MAP\n-DOC\n-STR\n")
+}
+
+// Explicit Non-Specific Tag
+fn test_suite_064_explicit_non_specific_tag() -> bool {
+    return suite_valid("! a\n", "+STR\n+DOC\n=VAL <!> :a\n-DOC\n-STR\n")
+}
+
+// Explicit Non-Specific Tag [1.3]
+fn test_suite_065_explicit_non_specific_tag_1_3() -> bool {
+    return suite_valid("---\n! a\n", "+STR\n+DOC ---\n=VAL <!> :a\n-DOC\n-STR\n")
+}
+
+// Flow Mapping
+fn test_suite_066_flow_mapping() -> bool {
+    return suite_valid("{foo: you, bar: far}\n", "+STR\n+DOC\n+MAP {}\n=VAL :foo\n=VAL :you\n=VAL :bar\n=VAL :far\n-MAP\n-DOC\n-STR\n")
+}
+
+// Flow mapping colon on line after key
+fn test_suite_067_flow_mapping_colon_on_line_after_key() -> bool {
+    return suite_valid("{\"foo\"\n: \"bar\"}\n", "+STR\n+DOC\n+MAP {}\n=VAL \"foo\n=VAL \"bar\n-MAP\n-DOC\n-STR\n")
+}
+
+// Flow Mapping in Block Sequence
+fn test_suite_068_flow_mapping_in_block_sequence() -> bool {
+    return suite_valid("- {a: b}\n", "+STR\n+DOC\n+SEQ\n+MAP {}\n=VAL :a\n=VAL :b\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Flow Mapping Key on two lines [INVALID]
+fn test_suite_069_flow_mapping_key_on_two_lines() -> bool {
+    return suite_invalid("[23\n]: 42\n")
+}
+
+// Flow mapping missing a separating comma [INVALID]
+fn test_suite_070_flow_mapping_missing_a_separating_comma() -> bool {
+    return suite_invalid("---\n{\n foo: 1\n bar: 2 }\n")
+}
+
+// Flow Sequence
+fn test_suite_071_flow_sequence() -> bool {
+    return suite_valid("[foo, bar, 42]\n", "+STR\n+DOC\n+SEQ []\n=VAL :foo\n=VAL :bar\n=VAL :42\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Flow Sequence in Block Mapping
+fn test_suite_072_flow_sequence_in_block_mapping() -> bool {
+    return suite_valid("a: [b, c]\n", "+STR\n+DOC\n+MAP\n=VAL :a\n+SEQ []\n=VAL :b\n=VAL :c\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Flow Sequence in Flow Mapping
+fn test_suite_073_flow_sequence_in_flow_mapping() -> bool {
+    return suite_valid("{a: [b, c], [d, e]: f}\n", "+STR\n+DOC\n+MAP {}\n=VAL :a\n+SEQ []\n=VAL :b\n=VAL :c\n-SEQ\n+SEQ []\n=VAL :d\n=VAL :e\n-SEQ\n=VAL :f\n-MAP\n-DOC\n-STR\n")
+}
+
+// Flow Sequence in Flow Sequence
+fn test_suite_074_flow_sequence_in_flow_sequence() -> bool {
+    return suite_valid("[a, [b, c]]\n", "+STR\n+DOC\n+SEQ []\n=VAL :a\n+SEQ []\n=VAL :b\n=VAL :c\n-SEQ\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Flow sequence with invalid comma at the beginning [INVALID]
+fn test_suite_075_flow_sequence_with_invalid_comma_at_the_beginnin() -> bool {
+    return suite_invalid("---\n[ , a, b, c ]\n")
+}
+
+// Flow sequence with invalid extra closing bracket [INVALID]
+fn test_suite_076_flow_sequence_with_invalid_extra_closing_bracket() -> bool {
+    return suite_invalid("---\n[ a, b, c ] ]\n")
+}
+
+// Flow sequence with invalid extra comma [INVALID]
+fn test_suite_077_flow_sequence_with_invalid_extra_comma() -> bool {
+    return suite_invalid("---\n[ a, b, c, , ]\n")
+}
+
+// Flow sequence without closing bracket [INVALID]
+fn test_suite_078_flow_sequence_without_closing_bracket() -> bool {
+    return suite_invalid("---\n[ [ a, b, c ]\n")
+}
+
+// Folded Block Scalar
+fn test_suite_079_folded_block_scalar() -> bool {
+    return suite_valid(">\n ab\n cd\n \n ef\n\n\n gh\n", "+STR\n+DOC\n=VAL >ab cd\\nef\\n\\ngh\\n\n-DOC\n-STR\n")
+}
+
+// Folded Block Scalar [1.3]
+fn test_suite_080_folded_block_scalar_1_3() -> bool {
+    return suite_valid("--- >\n ab\n cd\n \n ef\n\n\n gh\n", "+STR\n+DOC ---\n=VAL >ab cd\\nef\\n\\ngh\\n\n-DOC\n-STR\n")
+}
+
+// Implicit Flow Mapping Key on one line
+fn test_suite_081_implicit_flow_mapping_key_on_one_line() -> bool {
+    return suite_valid("[flow]: block\n", "+STR\n+DOC\n+MAP\n+SEQ []\n=VAL :flow\n-SEQ\n=VAL :block\n-MAP\n-DOC\n-STR\n")
+}
+
+// Implicit key followed by newline [INVALID]
+fn test_suite_082_implicit_key_followed_by_newline() -> bool {
+    return suite_invalid("---\n[ key\n  : value ]\n")
+}
+
+// Implicit key followed by newline and adjacent value [INVALID]
+fn test_suite_083_implicit_key_followed_by_newline_and_adjacent_va() -> bool {
+    return suite_invalid("[ \"key\"\n  :value ]\n")
+}
+
+// Invalid anchor in zero indented sequence [INVALID]
+fn test_suite_084_invalid_anchor_in_zero_indented_sequence() -> bool {
+    return suite_invalid("---\nseq:\n&anchor\n- a\n- b\n")
+}
+
+// Invalid block mapping key on same line as previous key [INVALID]
+fn test_suite_085_invalid_block_mapping_key_on_same_line_as_previo() -> bool {
+    return suite_invalid("---\nx: { y: z }in: valid\n")
+}
+
+// Invalid comment after comma [INVALID]
+fn test_suite_086_invalid_comment_after_comma() -> bool {
+    return suite_invalid("---\n[ a, b, c,#invalid\n]\n")
+}
+
+// Invalid comment after end of flow sequence [INVALID]
+fn test_suite_087_invalid_comment_after_end_of_flow_sequence() -> bool {
+    return suite_invalid("---\n[ a, b, c, ]#invalid\n")
+}
+
+// Invalid content after document end marker [INVALID]
+fn test_suite_088_invalid_content_after_document_end_marker() -> bool {
+    return suite_invalid("---\nkey: value\n... invalid\n")
+}
+
+// Invalid document markers in flow style [INVALID]
+fn test_suite_089_invalid_document_markers_in_flow_style() -> bool {
+    return suite_invalid("[\n--- ,\n...\n]\n")
+}
+
+// Invalid document-end marker in single quoted string [INVALID]
+fn test_suite_090_invalid_document_end_marker_in_single_quoted_str() -> bool {
+    return suite_invalid("---\n'\n...\n'\n")
+}
+
+// Invalid document-start marker in doublequoted tring [INVALID]
+fn test_suite_091_invalid_document_start_marker_in_doublequoted_tr() -> bool {
+    return suite_invalid("---\n\"\n---\n\"\n")
+}
+
+// Invalid escape in double quoted string [INVALID]
+fn test_suite_092_invalid_escape_in_double_quoted_string() -> bool {
+    return suite_invalid("---\n\"\\.\"\n")
+}
+
+// Invalid item after end of flow sequence [INVALID]
+fn test_suite_093_invalid_item_after_end_of_flow_sequence() -> bool {
+    return suite_invalid("---\n[\nsequence item\n]\ninvalid item\n")
+}
+
+// Invalid mapping after sequence [INVALID]
+fn test_suite_094_invalid_mapping_after_sequence() -> bool {
+    return suite_invalid("- item1\n- item2\ninvalid: x\n")
+}
+
+// Invalid mapping in plain multiline [INVALID]
+fn test_suite_095_invalid_mapping_in_plain_multiline() -> bool {
+    return suite_invalid("this\n is\n  invalid: x\n")
+}
+
+// Invalid Mapping in plain scalar [INVALID]
+fn test_suite_096_invalid_mapping_in_plain_scalar() -> bool {
+    return suite_invalid("key:\n  word1 word2\n  no: key\n")
+}
+
+// Invalid mapping in plain single line value [INVALID]
+fn test_suite_097_invalid_mapping_in_plain_single_line_value() -> bool {
+    return suite_invalid("a: b: c: d\n")
+}
+
+// Invalid nested mapping [INVALID]
+fn test_suite_098_invalid_nested_mapping() -> bool {
+    return suite_invalid("---\na: 'b': c\n")
+}
+
+// Invalid scalar after sequence [INVALID]
+fn test_suite_099_invalid_scalar_after_sequence() -> bool {
+    return suite_invalid("- item1\n- item2\ninvalid\n")
+}
+
+// Invalid scalar at the end of mapping [INVALID]
+fn test_suite_100_invalid_scalar_at_the_end_of_mapping() -> bool {
+    return suite_invalid("key:\n - item1\n - item2\ninvalid\n")
+}
+
+// Invalid scalar at the end of sequence [INVALID]
+fn test_suite_101_invalid_scalar_at_the_end_of_sequence() -> bool {
+    return suite_invalid("key:\n - bar\n - baz\n invalid\n")
+}
+
+// Invalid sequene item on same line as previous item [INVALID]
+fn test_suite_102_invalid_sequene_item_on_same_line_as_previous_it() -> bool {
+    return suite_invalid("---\n- { y: z }- invalid\n")
+}
+
+// Invalid tabs as indendation in a mapping [INVALID]
+fn test_suite_103_invalid_tabs_as_indendation_in_a_mapping() -> bool {
+    return suite_invalid("---\na:\n\tb:\n\t\tc: value\n")
+}
+
+// Invalid tag [INVALID]
+fn test_suite_104_invalid_tag() -> bool {
+    return suite_invalid("---\n!invalid{}tag scalar\n")
+}
+
+// Invalid text after block scalar indicator [INVALID]
+fn test_suite_105_invalid_text_after_block_scalar_indicator() -> bool {
+    return suite_invalid("---\nfolded: > first line\n  second line\n")
+}
+
+// Invalid value after mapping [INVALID]
+fn test_suite_106_invalid_value_after_mapping() -> bool {
+    return suite_invalid("foo:\n  bar\ninvalid\n")
+}
+
+// Key with anchor after missing explicit mapping value
+fn test_suite_107_key_with_anchor_after_missing_explicit_mapping_v() -> bool {
+    return suite_valid("---\na: 1\n? b\n&anchor c: 3\n", "+STR\n+DOC ---\n+MAP\n=VAL :a\n=VAL :1\n=VAL :b\n=VAL :\n=VAL &anchor :c\n=VAL :3\n-MAP\n-DOC\n-STR\n")
+}
+
+// Literal Block Scalar
+fn test_suite_108_literal_block_scalar() -> bool {
+    return suite_valid("a: |\n ab\n \n cd\n ef\n \n\n...\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL |ab\\n\\ncd\\nef\\n\n-MAP\n-DOC ...\n-STR\n")
+}
+
+// Literal block scalar with more spaces in first line [INVALID]
+fn test_suite_109_literal_block_scalar_with_more_spaces_in_first_l() -> bool {
+    return suite_invalid("---\nblock scalar: |\n     \n  more spaces at the beginning\n  are invalid\n")
+}
+
+// Literal unicode
+fn test_suite_110_literal_unicode() -> bool {
+    return suite_valid("---\nwanted: love ♥ and peace ☮\n", "+STR\n+DOC ---\n+MAP\n=VAL :wanted\n=VAL :love ♥ and peace ☮\n-MAP\n-DOC\n-STR\n")
+}
+
+// Lookahead test cases
+fn test_suite_111_lookahead_test_cases() -> bool {
+    return suite_valid("- bla\"keks: foo\n- bla]keks: foo\n", "+STR\n+DOC\n+SEQ\n+MAP\n=VAL :bla\"keks\n=VAL :foo\n-MAP\n+MAP\n=VAL :bla]keks\n=VAL :foo\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Mapping starting at --- line [INVALID]
+fn test_suite_112_mapping_starting_at_line() -> bool {
+    return suite_invalid("--- key1: value1\n    key2: value2\n")
+}
+
+// Mapping with anchor on document start line [INVALID]
+fn test_suite_113_mapping_with_anchor_on_document_start_line() -> bool {
+    return suite_invalid("--- &anchor a: b\n")
+}
+
+// Mapping, key and flow sequence item anchors
+fn test_suite_114_mapping_key_and_flow_sequence_item_anchors() -> bool {
+    return suite_valid("---\n&mapping\n&key [ &item a, b, c ]: value\n", "+STR\n+DOC ---\n+MAP &mapping\n+SEQ [] &key\n=VAL &item :a\n=VAL :b\n=VAL :c\n-SEQ\n=VAL :value\n-MAP\n-DOC\n-STR\n")
+}
+
+// Missing colon [INVALID]
+fn test_suite_115_missing_colon() -> bool {
+    return suite_invalid("top1:\n  key1: val1\ntop2\n")
+}
+
+// Missing comma in flow [INVALID]
+fn test_suite_116_missing_comma_in_flow() -> bool {
+    return suite_invalid("key: [ word1\n#  xxx\n  word2 ]\n")
+}
+
+// Missing document-end marker before directive [INVALID]
+fn test_suite_117_missing_document_end_marker_before_directive() -> bool {
+    return suite_invalid("---\nscalar1 # comment\n%YAML 1.2\n---\nscalar2\n")
+}
+
+// Missing space in YAML directive
+fn test_suite_118_missing_space_in_yaml_directive() -> bool {
+    return suite_valid("%YAML1.2\n---\nkey: value\n", "+STR\n+DOC ---\n+MAP\n=VAL :key\n=VAL :value\n-MAP\n-DOC\n-STR\n")
+}
+
+// Mixed Block Mapping (explicit to implicit)
+fn test_suite_119_mixed_block_mapping_explicit_to_implicit() -> bool {
+    return suite_valid("? a\n: 13\n1.5: d\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL :13\n=VAL :1.5\n=VAL :d\n-MAP\n-DOC\n-STR\n")
+}
+
+// Mixed Block Mapping (implicit to explicit)
+fn test_suite_120_mixed_block_mapping_implicit_to_explicit() -> bool {
+    return suite_valid("a: 4.2\n? 23\n: d\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL :4.2\n=VAL :23\n=VAL :d\n-MAP\n-DOC\n-STR\n")
+}
+
+// More indented lines at the beginning of folded block scalars
+fn test_suite_121_more_indented_lines_at_the_beginning_of_folded_b() -> bool {
+    return suite_valid("---\na: >2\n   more indented\n  regular\nb: >2\n\n\n   more indented\n  regular\n", "+STR\n+DOC ---\n+MAP\n=VAL :a\n=VAL > more indented\\nregular\\n\n=VAL :b\n=VAL >\\n\\n more indented\\nregular\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Multi-level Mapping Indent
+fn test_suite_122_multi_level_mapping_indent() -> bool {
+    return suite_valid("a:\n  b:\n    c: d\n  e:\n    f: g\nh: i\n", "+STR\n+DOC\n+MAP\n=VAL :a\n+MAP\n=VAL :b\n+MAP\n=VAL :c\n=VAL :d\n-MAP\n=VAL :e\n+MAP\n=VAL :f\n=VAL :g\n-MAP\n-MAP\n=VAL :h\n=VAL :i\n-MAP\n-DOC\n-STR\n")
+}
+
+// Multiline double quoted flow mapping key
+fn test_suite_123_multiline_double_quoted_flow_mapping_key() -> bool {
+    return suite_valid("---\n- { \"single line\": value}\n- { \"multi\n  line\": value}\n", "+STR\n+DOC ---\n+SEQ\n+MAP {}\n=VAL \"single line\n=VAL :value\n-MAP\n+MAP {}\n=VAL \"multi line\n=VAL :value\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Multiline double quoted implicit keys [INVALID]
+fn test_suite_124_multiline_double_quoted_implicit_keys() -> bool {
+    return suite_invalid("\"a\\nb\": 1\n\"c\n d\": 1\n")
+}
+
+// Multiline doublequoted flow mapping key without value
+fn test_suite_125_multiline_doublequoted_flow_mapping_key_without() -> bool {
+    return suite_valid("---\n- { \"single line\", a: b}\n- { \"multi\n  line\", a: b}\n", "+STR\n+DOC ---\n+SEQ\n+MAP {}\n=VAL \"single line\n=VAL :\n=VAL :a\n=VAL :b\n-MAP\n+MAP {}\n=VAL \"multi line\n=VAL :\n=VAL :a\n=VAL :b\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Multiline implicit keys [INVALID]
+fn test_suite_126_multiline_implicit_keys() -> bool {
+    return suite_invalid("a\\nb: 1\nc\n d: 1\n")
+}
+
+// Multiline plain flow mapping key
+fn test_suite_127_multiline_plain_flow_mapping_key() -> bool {
+    return suite_valid("---\n- { single line: value}\n- { multi\n  line: value}\n", "+STR\n+DOC ---\n+SEQ\n+MAP {}\n=VAL :single line\n=VAL :value\n-MAP\n+MAP {}\n=VAL :multi line\n=VAL :value\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Multiline plain flow mapping key without value
+fn test_suite_128_multiline_plain_flow_mapping_key_without_value() -> bool {
+    return suite_valid("---\n- { single line, a: b}\n- { multi\n  line, a: b}\n", "+STR\n+DOC ---\n+SEQ\n+MAP {}\n=VAL :single line\n=VAL :\n=VAL :a\n=VAL :b\n-MAP\n+MAP {}\n=VAL :multi line\n=VAL :\n=VAL :a\n=VAL :b\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Multiline plain scalar with empty line
+fn test_suite_129_multiline_plain_scalar_with_empty_line() -> bool {
+    return suite_valid("---\nplain: a\n b\n\n c\n", "+STR\n+DOC ---\n+MAP\n=VAL :plain\n=VAL :a b\\nc\n-MAP\n-DOC\n-STR\n")
+}
+
+// Multiline plain value with tabs on empty lines
+fn test_suite_130_multiline_plain_value_with_tabs_on_empty_lines() -> bool {
+    return suite_valid("key:\n  value\n  with\n  \t\n  tabs\n", "+STR\n+DOC\n+MAP\n=VAL :key\n=VAL :value with\\ntabs\n-MAP\n-DOC\n-STR\n")
+}
+
+// Multiline Scalar at Top Level
+fn test_suite_131_multiline_scalar_at_top_level() -> bool {
+    return suite_valid("a\nb  \n  c\nd\n\ne\n", "+STR\n+DOC\n=VAL :a b c d\\ne\n-DOC\n-STR\n")
+}
+
+// Multiline Scalar at Top Level [1.3]
+fn test_suite_132_multiline_scalar_at_top_level_1_3() -> bool {
+    return suite_valid("---\na\nb  \n  c\nd\n\ne\n", "+STR\n+DOC ---\n=VAL :a b c d\\ne\n-DOC\n-STR\n")
+}
+
+// Multiline Scalar in Mapping
+fn test_suite_133_multiline_scalar_in_mapping() -> bool {
+    return suite_valid("a: b\n c\nd:\n e\n  f\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL :b c\n=VAL :d\n=VAL :e f\n-MAP\n-DOC\n-STR\n")
+}
+
+// Multiline scalar that looks like a YAML directive
+fn test_suite_134_multiline_scalar_that_looks_like_a_yaml_directiv() -> bool {
+    return suite_valid("---\nscalar\n%YAML 1.2\n", "+STR\n+DOC ---\n=VAL :scalar %YAML 1.2\n-DOC\n-STR\n")
+}
+
+// Multiline single quoted implicit keys [INVALID]
+fn test_suite_135_multiline_single_quoted_implicit_keys() -> bool {
+    return suite_invalid("'a\\nb': 1\n'c\n d': 1\n")
+}
+
+// Multiple Entry Block Sequence
+fn test_suite_136_multiple_entry_block_sequence() -> bool {
+    return suite_valid("- foo\n- bar\n- 42\n", "+STR\n+DOC\n+SEQ\n=VAL :foo\n=VAL :bar\n=VAL :42\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Multiple Pair Block Mapping
+fn test_suite_137_multiple_pair_block_mapping() -> bool {
+    return suite_valid("foo: blue\nbar: arrr\nbaz: jazz\n", "+STR\n+DOC\n+MAP\n=VAL :foo\n=VAL :blue\n=VAL :bar\n=VAL :arrr\n=VAL :baz\n=VAL :jazz\n-MAP\n-DOC\n-STR\n")
+}
+
+// Nested flow collections
+fn test_suite_138_nested_flow_collections() -> bool {
+    return suite_valid("---\n{\n a: [\n  b, c, {\n   d: [e, f]\n  }\n ]\n}\n", "+STR\n+DOC ---\n+MAP {}\n=VAL :a\n+SEQ []\n=VAL :b\n=VAL :c\n+MAP {}\n=VAL :d\n+SEQ []\n=VAL :e\n=VAL :f\n-SEQ\n-MAP\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Nested flow collections on one line
+fn test_suite_139_nested_flow_collections_on_one_line() -> bool {
+    return suite_valid("---\n{ a: [b, c, { d: [e, f] } ] }\n", "+STR\n+DOC ---\n+MAP {}\n=VAL :a\n+SEQ []\n=VAL :b\n=VAL :c\n+MAP {}\n=VAL :d\n+SEQ []\n=VAL :e\n=VAL :f\n-SEQ\n-MAP\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Nested flow mapping sequence and mappings
+fn test_suite_140_nested_flow_mapping_sequence_and_mappings() -> bool {
+    return suite_valid("---\n{ top1: [item1, {key2: value2}, item3], top2: value2 }\n", "+STR\n+DOC ---\n+MAP {}\n=VAL :top1\n+SEQ []\n=VAL :item1\n+MAP {}\n=VAL :key2\n=VAL :value2\n-MAP\n=VAL :item3\n-SEQ\n=VAL :top2\n=VAL :value2\n-MAP\n-DOC\n-STR\n")
+}
+
+// Nested implicit complex keys
+fn test_suite_141_nested_implicit_complex_keys() -> bool {
+    return suite_valid("---\n[\n  [ a, [ [[b,c]]: d, e]]: 23\n]\n", "+STR\n+DOC ---\n+SEQ []\n+MAP {}\n+SEQ []\n=VAL :a\n+SEQ []\n+MAP {}\n+SEQ []\n+SEQ []\n=VAL :b\n=VAL :c\n-SEQ\n-SEQ\n=VAL :d\n-MAP\n=VAL :e\n-SEQ\n-SEQ\n=VAL :23\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Nested top level flow mapping
+fn test_suite_142_nested_top_level_flow_mapping() -> bool {
+    return suite_valid("{ key: [[[\n  value\n ]]]\n}\n", "+STR\n+DOC\n+MAP {}\n=VAL :key\n+SEQ []\n+SEQ []\n+SEQ []\n=VAL :value\n-SEQ\n-SEQ\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Node Anchor and Tag on Seperate Lines
+fn test_suite_143_node_anchor_and_tag_on_seperate_lines() -> bool {
+    return suite_valid("key: &anchor\n !!map\n  a: b\n", "+STR\n+DOC\n+MAP\n=VAL :key\n+MAP &anchor <tag:yaml.org,2002:map>\n=VAL :a\n=VAL :b\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Node anchor in sequence [INVALID]
+fn test_suite_144_node_anchor_in_sequence() -> bool {
+    return suite_invalid("- item1\n&node\n- item2\n")
+}
+
+// Node anchor not indented [INVALID]
+fn test_suite_145_node_anchor_not_indented() -> bool {
+    return suite_invalid("key: &x\n!!map\n  a: b\n")
+}
+
+// Node and Mapping Key Anchors
+fn test_suite_146_node_and_mapping_key_anchors() -> bool {
+    return suite_valid("---\ntop1: &node1\n  &k1 key1: one\ntop2: &node2 # comment\n  key2: two\ntop3:\n  &k3 key3: three\ntop4:\n  &node4\n  &k4 key4: four\ntop5:\n  &node5\n  key5: five\ntop6: &val6\n  six\ntop7:\n  &val7 seven\n", "+STR\n+DOC ---\n+MAP\n=VAL :top1\n+MAP &node1\n=VAL &k1 :key1\n=VAL :one\n-MAP\n=VAL :top2\n+MAP &node2\n=VAL :key2\n=VAL :two\n-MAP\n=VAL :top3\n+MAP\n=VAL &k3 :key3\n=VAL :three\n-MAP\n=VAL :top4\n+MAP &node4\n=VAL &k4 :key4\n=VAL :four\n-MAP\n=VAL :top5\n+MAP &node5\n=VAL :key5\n=VAL :five\n-MAP\n=VAL :top6\n=VAL &val6 :six\n=VAL :top7\n=VAL &val7 :seven\n-MAP\n-DOC\n-STR\n")
+}
+
+// Node and Mapping Key Anchors [1.3]
+fn test_suite_147_node_and_mapping_key_anchors_1_3() -> bool {
+    return suite_valid("---\ntop1: &node1\n  &k1 key1: one\ntop2: &node2 # comment\n  key2: two\ntop3:\n  &k3 key3: three\ntop4: &node4\n  &k4 key4: four\ntop5: &node5\n  key5: five\ntop6: &val6\n  six\ntop7:\n  &val7 seven\n", "+STR\n+DOC ---\n+MAP\n=VAL :top1\n+MAP &node1\n=VAL &k1 :key1\n=VAL :one\n-MAP\n=VAL :top2\n+MAP &node2\n=VAL :key2\n=VAL :two\n-MAP\n=VAL :top3\n+MAP\n=VAL &k3 :key3\n=VAL :three\n-MAP\n=VAL :top4\n+MAP &node4\n=VAL &k4 :key4\n=VAL :four\n-MAP\n=VAL :top5\n+MAP &node5\n=VAL :key5\n=VAL :five\n-MAP\n=VAL :top6\n=VAL &val6 :six\n=VAL :top7\n=VAL &val7 :seven\n-MAP\n-DOC\n-STR\n")
+}
+
+// Non-Specific Tags on Scalars
+fn test_suite_148_non_specific_tags_on_scalars() -> bool {
+    return suite_valid("- plain\n- \"double quoted\"\n- 'single quoted'\n- >\n  block\n- plain again\n", "+STR\n+DOC\n+SEQ\n=VAL :plain\n=VAL \"double quoted\n=VAL 'single quoted\n=VAL >block\\n\n=VAL :plain again\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Plain mapping key ending with colon
+fn test_suite_149_plain_mapping_key_ending_with_colon() -> bool {
+    return suite_valid("---\nkey ends with two colons::: value\n", "+STR\n+DOC ---\n+MAP\n=VAL :key ends with two colons::\n=VAL :value\n-MAP\n-DOC\n-STR\n")
+}
+
+// Plain Scalar looking like key, comment, anchor and tag
+fn test_suite_150_plain_scalar_looking_like_key_comment_anchor_and() -> bool {
+    return suite_valid("k:#foo\n &a !t s\n", "+STR\n+DOC\n=VAL :k:#foo &a !t s\n-DOC\n-STR\n")
+}
+
+// Plain Scalar looking like key, comment, anchor and tag [1.3]
+fn test_suite_151_plain_scalar_looking_like_key_comment_anchor_and() -> bool {
+    return suite_valid("---\nk:#foo\n &a !t s\n", "+STR\n+DOC ---\n=VAL :k:#foo &a !t s\n-DOC\n-STR\n")
+}
+
+// Plain scalar with backslashes
+fn test_suite_152_plain_scalar_with_backslashes() -> bool {
+    return suite_valid("---\nplain\\value\\with\\backslashes\n", "+STR\n+DOC ---\n=VAL :plain\\\\value\\\\with\\\\backslashes\n-DOC\n-STR\n")
+}
+
+// Plain URL in flow mapping
+fn test_suite_153_plain_url_in_flow_mapping() -> bool {
+    return suite_valid("- { url: http://example.org }\n", "+STR\n+DOC\n+SEQ\n+MAP {}\n=VAL :url\n=VAL :http://example.org\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Scalar value with two anchors [INVALID]
+fn test_suite_154_scalar_value_with_two_anchors() -> bool {
+    return suite_invalid("top1: &node1\n  &k1 key1: val1\ntop2: &node2\n  &v2 val2\n")
+}
+
+// Scalars on --- line
+fn test_suite_155_scalars_on_line() -> bool {
+    return suite_valid("--- \"quoted\nstring\"\n--- &node foo\n", "+STR\n+DOC ---\n=VAL \"quoted string\n-DOC\n+DOC ---\n=VAL &node :foo\n-DOC\n-STR\n")
+}
+
+// Sequence entry that looks like two with wrong indentation
+fn test_suite_156_sequence_entry_that_looks_like_two_with_wrong_in() -> bool {
+    return suite_valid("- single multiline\n - sequence entry\n", "+STR\n+DOC\n+SEQ\n=VAL :single multiline - sequence entry\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Sequence Indent
+fn test_suite_157_sequence_indent() -> bool {
+    return suite_valid("foo:\n- 42\nbar:\n  - 44\n", "+STR\n+DOC\n+MAP\n=VAL :foo\n+SEQ\n=VAL :42\n-SEQ\n=VAL :bar\n+SEQ\n=VAL :44\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Sequence on same Line as Mapping Key [INVALID]
+fn test_suite_158_sequence_on_same_line_as_mapping_key() -> bool {
+    return suite_invalid("key: - a\n     - b\n")
+}
+
+// Sequence With Same Indentation as Parent Mapping
+fn test_suite_159_sequence_with_same_indentation_as_parent_mapping() -> bool {
+    return suite_valid("1:\n- 2\n- 3\n4: 5\n", "+STR\n+DOC\n+MAP\n=VAL :1\n+SEQ\n=VAL :2\n=VAL :3\n-SEQ\n=VAL :4\n=VAL :5\n-MAP\n-DOC\n-STR\n")
+}
+
+// Simple Mapping Indent
+fn test_suite_160_simple_mapping_indent() -> bool {
+    return suite_valid("foo:\n  bar: baz\n", "+STR\n+DOC\n+MAP\n=VAL :foo\n+MAP\n=VAL :bar\n=VAL :baz\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Single block sequence with anchor
+fn test_suite_161_single_block_sequence_with_anchor() -> bool {
+    return suite_valid("&sequence\n- a\n", "+STR\n+DOC\n+SEQ &sequence\n=VAL :a\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Single block sequence with anchor and explicit document start
+fn test_suite_162_single_block_sequence_with_anchor_and_explicit_d() -> bool {
+    return suite_valid("--- &sequence\n- a\n", "+STR\n+DOC ---\n+SEQ &sequence\n=VAL :a\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Single Entry Block Sequence
+fn test_suite_163_single_entry_block_sequence() -> bool {
+    return suite_valid("- foo\n", "+STR\n+DOC\n+SEQ\n=VAL :foo\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Single Pair Block Mapping
+fn test_suite_164_single_pair_block_mapping() -> bool {
+    return suite_valid("foo: bar\n", "+STR\n+DOC\n+MAP\n=VAL :foo\n=VAL :bar\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.1. Sequence of Scalars
+fn test_suite_165_spec_example_2_1_sequence_of_scalars() -> bool {
+    return suite_valid("- Mark McGwire\n- Sammy Sosa\n- Ken Griffey\n", "+STR\n+DOC\n+SEQ\n=VAL :Mark McGwire\n=VAL :Sammy Sosa\n=VAL :Ken Griffey\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.2. Mapping Scalars to Scalars
+fn test_suite_166_spec_example_2_2_mapping_scalars_to_scalars() -> bool {
+    return suite_valid("hr:  65    # Home runs\navg: 0.278 # Batting average\nrbi: 147   # Runs Batted In\n", "+STR\n+DOC\n+MAP\n=VAL :hr\n=VAL :65\n=VAL :avg\n=VAL :0.278\n=VAL :rbi\n=VAL :147\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.3. Mapping Scalars to Sequences
+fn test_suite_167_spec_example_2_3_mapping_scalars_to_sequences() -> bool {
+    return suite_valid("american:\n  - Boston Red Sox\n  - Detroit Tigers\n  - New York Yankees\nnational:\n  - New York Mets\n  - Chicago Cubs\n  - Atlanta Braves\n", "+STR\n+DOC\n+MAP\n=VAL :american\n+SEQ\n=VAL :Boston Red Sox\n=VAL :Detroit Tigers\n=VAL :New York Yankees\n-SEQ\n=VAL :national\n+SEQ\n=VAL :New York Mets\n=VAL :Chicago Cubs\n=VAL :Atlanta Braves\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.4. Sequence of Mappings
+fn test_suite_168_spec_example_2_4_sequence_of_mappings() -> bool {
+    return suite_valid("-\n  name: Mark McGwire\n  hr:   65\n  avg:  0.278\n-\n  name: Sammy Sosa\n  hr:   63\n  avg:  0.288\n", "+STR\n+DOC\n+SEQ\n+MAP\n=VAL :name\n=VAL :Mark McGwire\n=VAL :hr\n=VAL :65\n=VAL :avg\n=VAL :0.278\n-MAP\n+MAP\n=VAL :name\n=VAL :Sammy Sosa\n=VAL :hr\n=VAL :63\n=VAL :avg\n=VAL :0.288\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.5. Sequence of Sequences
+fn test_suite_169_spec_example_2_5_sequence_of_sequences() -> bool {
+    return suite_valid("- [name        , hr, avg  ]\n- [Mark McGwire, 65, 0.278]\n- [Sammy Sosa  , 63, 0.288]\n", "+STR\n+DOC\n+SEQ\n+SEQ []\n=VAL :name\n=VAL :hr\n=VAL :avg\n-SEQ\n+SEQ []\n=VAL :Mark McGwire\n=VAL :65\n=VAL :0.278\n-SEQ\n+SEQ []\n=VAL :Sammy Sosa\n=VAL :63\n=VAL :0.288\n-SEQ\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.6. Mapping of Mappings
+fn test_suite_170_spec_example_2_6_mapping_of_mappings() -> bool {
+    return suite_valid("Mark McGwire: {hr: 65, avg: 0.278}\nSammy Sosa: {\n    hr: 63,\n    avg: 0.288\n  }\n", "+STR\n+DOC\n+MAP\n=VAL :Mark McGwire\n+MAP {}\n=VAL :hr\n=VAL :65\n=VAL :avg\n=VAL :0.278\n-MAP\n=VAL :Sammy Sosa\n+MAP {}\n=VAL :hr\n=VAL :63\n=VAL :avg\n=VAL :0.288\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.7. Two Documents in a Stream
+fn test_suite_171_spec_example_2_7_two_documents_in_a_stream() -> bool {
+    return suite_valid("# Ranking of 1998 home runs\n---\n- Mark McGwire\n- Sammy Sosa\n- Ken Griffey\n\n# Team ranking\n---\n- Chicago Cubs\n- St Louis Cardinals\n", "+STR\n+DOC ---\n+SEQ\n=VAL :Mark McGwire\n=VAL :Sammy Sosa\n=VAL :Ken Griffey\n-SEQ\n-DOC\n+DOC ---\n+SEQ\n=VAL :Chicago Cubs\n=VAL :St Louis Cardinals\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.8. Play by Play Feed from a Game
+fn test_suite_172_spec_example_2_8_play_by_play_feed_from_a_game() -> bool {
+    return suite_valid("---\ntime: 20:03:20\nplayer: Sammy Sosa\naction: strike (miss)\n...\n---\ntime: 20:03:47\nplayer: Sammy Sosa\naction: grand slam\n...\n", "+STR\n+DOC ---\n+MAP\n=VAL :time\n=VAL :20:03:20\n=VAL :player\n=VAL :Sammy Sosa\n=VAL :action\n=VAL :strike (miss)\n-MAP\n-DOC ...\n+DOC ---\n+MAP\n=VAL :time\n=VAL :20:03:47\n=VAL :player\n=VAL :Sammy Sosa\n=VAL :action\n=VAL :grand slam\n-MAP\n-DOC ...\n-STR\n")
+}
+
+// Spec Example 2.9. Single Document with Two Comments
+fn test_suite_173_spec_example_2_9_single_document_with_two_commen() -> bool {
+    return suite_valid("---\nhr: # 1998 hr ranking\n  - Mark McGwire\n  - Sammy Sosa\nrbi:\n  # 1998 rbi ranking\n  - Sammy Sosa\n  - Ken Griffey\n", "+STR\n+DOC ---\n+MAP\n=VAL :hr\n+SEQ\n=VAL :Mark McGwire\n=VAL :Sammy Sosa\n-SEQ\n=VAL :rbi\n+SEQ\n=VAL :Sammy Sosa\n=VAL :Ken Griffey\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.10. Node for “Sammy Sosa” appears twice in this document
+fn test_suite_174_spec_example_2_10_node_for_sammy_sosa_appears_tw() -> bool {
+    return suite_valid("---\nhr:\n  - Mark McGwire\n  # Following node labeled SS\n  - &SS Sammy Sosa\nrbi:\n  - *SS # Subsequent occurrence\n  - Ken Griffey\n", "+STR\n+DOC ---\n+MAP\n=VAL :hr\n+SEQ\n=VAL :Mark McGwire\n=VAL &SS :Sammy Sosa\n-SEQ\n=VAL :rbi\n+SEQ\n=ALI *SS\n=VAL :Ken Griffey\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.11. Mapping between Sequences
+fn test_suite_175_spec_example_2_11_mapping_between_sequences() -> bool {
+    return suite_valid("? - Detroit Tigers\n  - Chicago cubs\n:\n  - 2001-07-23\n\n? [ New York Yankees,\n    Atlanta Braves ]\n: [ 2001-07-02, 2001-08-12,\n    2001-08-14 ]\n", "+STR\n+DOC\n+MAP\n+SEQ\n=VAL :Detroit Tigers\n=VAL :Chicago cubs\n-SEQ\n+SEQ\n=VAL :2001-07-23\n-SEQ\n+SEQ []\n=VAL :New York Yankees\n=VAL :Atlanta Braves\n-SEQ\n+SEQ []\n=VAL :2001-07-02\n=VAL :2001-08-12\n=VAL :2001-08-14\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.12. Compact Nested Mapping
+fn test_suite_176_spec_example_2_12_compact_nested_mapping() -> bool {
+    return suite_valid("---\n# Products purchased\n- item    : Super Hoop\n  quantity: 1\n- item    : Basketball\n  quantity: 4\n- item    : Big Shoes\n  quantity: 1\n", "+STR\n+DOC ---\n+SEQ\n+MAP\n=VAL :item\n=VAL :Super Hoop\n=VAL :quantity\n=VAL :1\n-MAP\n+MAP\n=VAL :item\n=VAL :Basketball\n=VAL :quantity\n=VAL :4\n-MAP\n+MAP\n=VAL :item\n=VAL :Big Shoes\n=VAL :quantity\n=VAL :1\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.13. In literals, newlines are preserved
+fn test_suite_177_spec_example_2_13_in_literals_newlines_are_prese() -> bool {
+    return suite_valid("# ASCII Art\n--- |\n  \\//||\\/||\n  // ||  ||__\n", "+STR\n+DOC ---\n=VAL |\\\\//||\\\\/||\\n// ||  ||__\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.14. In the folded scalars, newlines become spaces
+fn test_suite_178_spec_example_2_14_in_the_folded_scalars_newlines() -> bool {
+    return suite_valid("--- >\n  Mark McGwire's\n  year was crippled\n  by a knee injury.\n", "+STR\n+DOC ---\n=VAL >Mark McGwire's year was crippled by a knee injury.\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.15. Folded newlines are preserved for "more indented" and blank lines
+fn test_suite_179_spec_example_2_15_folded_newlines_are_preserved() -> bool {
+    return suite_valid(">\n Sammy Sosa completed another\n fine season with great stats.\n\n   63 Home Runs\n   0.288 Batting Average\n\n What a year!\n", "+STR\n+DOC\n=VAL >Sammy Sosa completed another fine season with great stats.\\n\\n  63 Home Runs\\n  0.288 Batting Average\\n\\nWhat a year!\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.16. Indentation determines scope
+fn test_suite_180_spec_example_2_16_indentation_determines_scope() -> bool {
+    return suite_valid("name: Mark McGwire\naccomplishment: >\n  Mark set a major league\n  home run record in 1998.\nstats: |\n  65 Home Runs\n  0.278 Batting Average\n", "+STR\n+DOC\n+MAP\n=VAL :name\n=VAL :Mark McGwire\n=VAL :accomplishment\n=VAL >Mark set a major league home run record in 1998.\\n\n=VAL :stats\n=VAL |65 Home Runs\\n0.278 Batting Average\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.17. Quoted Scalars
+fn test_suite_181_spec_example_2_17_quoted_scalars() -> bool {
+    return suite_valid("unicode: \"Sosa did fine.\\u263A\"\ncontrol: \"\\b1998\\t1999\\t2000\\n\"\nhex esc: \"\\x0d\\x0a is \\r\\n\"\n\nsingle: '\"Howdy!\" he cried.'\nquoted: ' # Not a ''comment''.'\ntie-fighter: '|\\-*-/|'\n", "+STR\n+DOC\n+MAP\n=VAL :unicode\n=VAL \"Sosa did fine.☺\n=VAL :control\n=VAL \"\\b1998\\t1999\\t2000\\n\n=VAL :hex esc\n=VAL \"\\r\\n is \\r\\n\n=VAL :single\n=VAL '\"Howdy!\" he cried.\n=VAL :quoted\n=VAL ' # Not a 'comment'.\n=VAL :tie-fighter\n=VAL '|\\\\-*-/|\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.18. Multi-line Flow Scalars
+fn test_suite_182_spec_example_2_18_multi_line_flow_scalars() -> bool {
+    return suite_valid("plain:\n  This unquoted scalar\n  spans many lines.\n\nquoted: \"So does this\n  quoted scalar.\\n\"\n", "+STR\n+DOC\n+MAP\n=VAL :plain\n=VAL :This unquoted scalar spans many lines.\n=VAL :quoted\n=VAL \"So does this quoted scalar.\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.23. Various Explicit Tags
+fn test_suite_183_spec_example_2_23_various_explicit_tags() -> bool {
+    return suite_valid("---\nnot-date: !!str 2002-04-28\n\npicture: !!binary |\n R0lGODlhDAAMAIQAAP//9/X\n 17unp5WZmZgAAAOfn515eXv\n Pz7Y6OjuDg4J+fn5OTk6enp\n 56enmleECcgggoBADs=\n\napplication specific tag: !something |\n The semantics of the tag\n above may be different for\n different documents.\n", "+STR\n+DOC ---\n+MAP\n=VAL :not-date\n=VAL <tag:yaml.org,2002:str> :2002-04-28\n=VAL :picture\n=VAL <tag:yaml.org,2002:binary> |R0lGODlhDAAMAIQAAP//9/X\\n17unp5WZmZgAAAOfn515eXv\\nPz7Y6OjuDg4J+fn5OTk6enp\\n56enmleECcgggoBADs=\\n\n=VAL :application specific tag\n=VAL <!something> |The semantics of the tag\\nabove may be different for\\ndifferent documents.\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.24. Global Tags
+fn test_suite_184_spec_example_2_24_global_tags() -> bool {
+    return suite_valid("%TAG ! tag:clarkevans.com,2002:\n--- !shape\n  # Use the ! handle for presenting\n  # tag:clarkevans.com,2002:circle\n- !circle\n  center: &ORIGIN {x: 73, y: 129}\n  radius: 7\n- !line\n  start: *ORIGIN\n  finish: { x: 89, y: 102 }\n- !label\n  start: *ORIGIN\n  color: 0xFFEEBB\n  text: Pretty vector drawing.\n", "+STR\n+DOC ---\n+SEQ <tag:clarkevans.com,2002:shape>\n+MAP <tag:clarkevans.com,2002:circle>\n=VAL :center\n+MAP {} &ORIGIN\n=VAL :x\n=VAL :73\n=VAL :y\n=VAL :129\n-MAP\n=VAL :radius\n=VAL :7\n-MAP\n+MAP <tag:clarkevans.com,2002:line>\n=VAL :start\n=ALI *ORIGIN\n=VAL :finish\n+MAP {}\n=VAL :x\n=VAL :89\n=VAL :y\n=VAL :102\n-MAP\n-MAP\n+MAP <tag:clarkevans.com,2002:label>\n=VAL :start\n=ALI *ORIGIN\n=VAL :color\n=VAL :0xFFEEBB\n=VAL :text\n=VAL :Pretty vector drawing.\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.25. Unordered Sets
+fn test_suite_185_spec_example_2_25_unordered_sets() -> bool {
+    return suite_valid("# Sets are represented as a\n# Mapping where each key is\n# associated with a null value\n--- !!set\n? Mark McGwire\n? Sammy Sosa\n? Ken Griff\n", "+STR\n+DOC ---\n+MAP <tag:yaml.org,2002:set>\n=VAL :Mark McGwire\n=VAL :\n=VAL :Sammy Sosa\n=VAL :\n=VAL :Ken Griff\n=VAL :\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.26. Ordered Mappings
+fn test_suite_186_spec_example_2_26_ordered_mappings() -> bool {
+    return suite_valid("# Ordered maps are represented as\n# A sequence of mappings, with\n# each mapping having one key\n--- !!omap\n- Mark McGwire: 65\n- Sammy Sosa: 63\n- Ken Griffy: 58\n", "+STR\n+DOC ---\n+SEQ <tag:yaml.org,2002:omap>\n+MAP\n=VAL :Mark McGwire\n=VAL :65\n-MAP\n+MAP\n=VAL :Sammy Sosa\n=VAL :63\n-MAP\n+MAP\n=VAL :Ken Griffy\n=VAL :58\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.27. Invoice
+fn test_suite_187_spec_example_2_27_invoice() -> bool {
+    return suite_valid("--- !<tag:clarkevans.com,2002:invoice>\ninvoice: 34843\ndate   : 2001-01-23\nbill-to: &id001\n    given  : Chris\n    family : Dumars\n    address:\n        lines: |\n            458 Walkman Dr.\n            Suite #292\n        city    : Royal Oak\n        state   : MI\n        postal  : 48046\nship-to: *id001\nproduct:\n    - sku         : BL394D\n      quantity    : 4\n      description : Basketball\n      price       : 450.00\n    - sku         : BL4438H\n      quantity    : 1\n      description : Super Hoop\n      price       : 2392.00\ntax  : 251.42\ntotal: 4443.52\ncomments:\n    Late afternoon is best.\n    Backup contact is Nancy\n    Billsmer @ 338-4338.\n", "+STR\n+DOC ---\n+MAP <tag:clarkevans.com,2002:invoice>\n=VAL :invoice\n=VAL :34843\n=VAL :date\n=VAL :2001-01-23\n=VAL :bill-to\n+MAP &id001\n=VAL :given\n=VAL :Chris\n=VAL :family\n=VAL :Dumars\n=VAL :address\n+MAP\n=VAL :lines\n=VAL |458 Walkman Dr.\\nSuite #292\\n\n=VAL :city\n=VAL :Royal Oak\n=VAL :state\n=VAL :MI\n=VAL :postal\n=VAL :48046\n-MAP\n-MAP\n=VAL :ship-to\n=ALI *id001\n=VAL :product\n+SEQ\n+MAP\n=VAL :sku\n=VAL :BL394D\n=VAL :quantity\n=VAL :4\n=VAL :description\n=VAL :Basketball\n=VAL :price\n=VAL :450.00\n-MAP\n+MAP\n=VAL :sku\n=VAL :BL4438H\n=VAL :quantity\n=VAL :1\n=VAL :description\n=VAL :Super Hoop\n=VAL :price\n=VAL :2392.00\n-MAP\n-SEQ\n=VAL :tax\n=VAL :251.42\n=VAL :total\n=VAL :4443.52\n=VAL :comments\n=VAL :Late afternoon is best. Backup contact is Nancy Billsmer @ 338-4338.\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 2.28. Log File
+fn test_suite_188_spec_example_2_28_log_file() -> bool {
+    return suite_valid("---\nTime: 2001-11-23 15:01:42 -5\nUser: ed\nWarning:\n  This is an error message\n  for the log file\n---\nTime: 2001-11-23 15:02:31 -5\nUser: ed\nWarning:\n  A slightly different error\n  message.\n---\nDate: 2001-11-23 15:03:17 -5\nUser: ed\nFatal:\n  Unknown variable \"bar\"\nStack:\n  - file: TopClass.py\n    line: 23\n    code: |\n      x = MoreObject(\"345\\n\")\n  - file: MoreClass.py\n    line: 58\n    code: |-\n      foo = bar\n", "+STR\n+DOC ---\n+MAP\n=VAL :Time\n=VAL :2001-11-23 15:01:42 -5\n=VAL :User\n=VAL :ed\n=VAL :Warning\n=VAL :This is an error message for the log file\n-MAP\n-DOC\n+DOC ---\n+MAP\n=VAL :Time\n=VAL :2001-11-23 15:02:31 -5\n=VAL :User\n=VAL :ed\n=VAL :Warning\n=VAL :A slightly different error message.\n-MAP\n-DOC\n+DOC ---\n+MAP\n=VAL :Date\n=VAL :2001-11-23 15:03:17 -5\n=VAL :User\n=VAL :ed\n=VAL :Fatal\n=VAL :Unknown variable \"bar\"\n=VAL :Stack\n+SEQ\n+MAP\n=VAL :file\n=VAL :TopClass.py\n=VAL :line\n=VAL :23\n=VAL :code\n=VAL |x = MoreObject(\"345\\\\n\")\\n\n-MAP\n+MAP\n=VAL :file\n=VAL :MoreClass.py\n=VAL :line\n=VAL :58\n=VAL :code\n=VAL |foo = bar\n-MAP\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 5.3. Block Structure Indicators
+fn test_suite_189_spec_example_5_3_block_structure_indicators() -> bool {
+    return suite_valid("sequence:\n- one\n- two\nmapping:\n  ? sky\n  : blue\n  sea : green\n", "+STR\n+DOC\n+MAP\n=VAL :sequence\n+SEQ\n=VAL :one\n=VAL :two\n-SEQ\n=VAL :mapping\n+MAP\n=VAL :sky\n=VAL :blue\n=VAL :sea\n=VAL :green\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 5.4. Flow Collection Indicators
+fn test_suite_190_spec_example_5_4_flow_collection_indicators() -> bool {
+    return suite_valid("sequence: [ one, two, ]\nmapping: { sky: blue, sea: green }\n", "+STR\n+DOC\n+MAP\n=VAL :sequence\n+SEQ []\n=VAL :one\n=VAL :two\n-SEQ\n=VAL :mapping\n+MAP {}\n=VAL :sky\n=VAL :blue\n=VAL :sea\n=VAL :green\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 5.5. Comment Indicator
+fn test_suite_191_spec_example_5_5_comment_indicator() -> bool {
+    return suite_valid("# Comment only.\n", "+STR\n-STR\n")
+}
+
+// Spec Example 5.6. Node Property Indicators
+fn test_suite_192_spec_example_5_6_node_property_indicators() -> bool {
+    return suite_valid("anchored: !local &anchor value\nalias: *anchor\n", "+STR\n+DOC\n+MAP\n=VAL :anchored\n=VAL &anchor <!local> :value\n=VAL :alias\n=ALI *anchor\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 5.7. Block Scalar Indicators
+fn test_suite_193_spec_example_5_7_block_scalar_indicators() -> bool {
+    return suite_valid("literal: |\n  some\n  text\nfolded: >\n  some\n  text\n", "+STR\n+DOC\n+MAP\n=VAL :literal\n=VAL |some\\ntext\\n\n=VAL :folded\n=VAL >some text\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 5.8. Quoted Scalar Indicators
+fn test_suite_194_spec_example_5_8_quoted_scalar_indicators() -> bool {
+    return suite_valid("single: 'text'\ndouble: \"text\"\n", "+STR\n+DOC\n+MAP\n=VAL :single\n=VAL 'text\n=VAL :double\n=VAL \"text\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 5.9. Directive Indicator
+fn test_suite_195_spec_example_5_9_directive_indicator() -> bool {
+    return suite_valid("%YAML 1.2\n--- text\n", "+STR\n+DOC ---\n=VAL :text\n-DOC\n-STR\n")
+}
+
+// Spec Example 5.12. Tabs and Spaces
+fn test_suite_196_spec_example_5_12_tabs_and_spaces() -> bool {
+    return suite_valid("# Tabs and spaces\nquoted: \"Quoted \t\"\nblock:\t|\n  void main() {\n  \tprintf(\"Hello, world!\\n\");\n  }\n", "+STR\n+DOC\n+MAP\n=VAL :quoted\n=VAL \"Quoted \\t\n=VAL :block\n=VAL |void main() {\\n\\tprintf(\"Hello, world!\\\\n\");\\n}\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.1. Indentation Spaces
+fn test_suite_197_spec_example_6_1_indentation_spaces() -> bool {
+    return suite_valid("  # Leading comment line spaces are\n   # neither content nor indentation.\n    \nNot indented:\n By one space: |\n    By four\n      spaces\n Flow style: [    # Leading spaces\n   By two,        # in flow style\n  Also by two,    # are neither\n  \tStill by two   # content nor\n    ]             # indentation.\n", "+STR\n+DOC\n+MAP\n=VAL :Not indented\n+MAP\n=VAL :By one space\n=VAL |By four\\n  spaces\\n\n=VAL :Flow style\n+SEQ []\n=VAL :By two\n=VAL :Also by two\n=VAL :Still by two\n-SEQ\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.2. Indentation Indicators
+fn test_suite_198_spec_example_6_2_indentation_indicators() -> bool {
+    return suite_valid("? a\n: -\tb\n  -  -\tc\n     - d\n", "+STR\n+DOC\n+MAP\n=VAL :a\n+SEQ\n=VAL :b\n+SEQ\n=VAL :c\n=VAL :d\n-SEQ\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.3. Separation Spaces
+fn test_suite_199_spec_example_6_3_separation_spaces() -> bool {
+    return suite_valid("- foo:\t bar\n- - baz\n  -\tbaz\n", "+STR\n+DOC\n+SEQ\n+MAP\n=VAL :foo\n=VAL :bar\n-MAP\n+SEQ\n=VAL :baz\n=VAL :baz\n-SEQ\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.4. Line Prefixes
+fn test_suite_200_spec_example_6_4_line_prefixes() -> bool {
+    return suite_valid("plain: text\n  lines\nquoted: \"text\n  \tlines\"\nblock: |\n  text\n   \tlines\n", "+STR\n+DOC\n+MAP\n=VAL :plain\n=VAL :text lines\n=VAL :quoted\n=VAL \"text lines\n=VAL :block\n=VAL |text\\n \\tlines\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.5. Empty Lines
+fn test_suite_201_spec_example_6_5_empty_lines() -> bool {
+    return suite_valid("Folding:\n  \"Empty line\n   \t\n  as a line feed\"\nChomping: |\n  Clipped empty lines\n \n\n", "+STR\n+DOC\n+MAP\n=VAL :Folding\n=VAL \"Empty line\\nas a line feed\n=VAL :Chomping\n=VAL |Clipped empty lines\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.5. Empty Lines [1.3]
+fn test_suite_202_spec_example_6_5_empty_lines_1_3() -> bool {
+    return suite_valid("Folding:\n  \"Empty line\n\n  as a line feed\"\nChomping: |\n  Clipped empty lines\n \n\n", "+STR\n+DOC\n+MAP\n=VAL :Folding\n=VAL \"Empty line\\nas a line feed\n=VAL :Chomping\n=VAL |Clipped empty lines\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.6. Line Folding
+fn test_suite_203_spec_example_6_6_line_folding() -> bool {
+    return suite_valid(">-\n  trimmed\n  \n \n\n  as\n  space\n", "+STR\n+DOC\n=VAL >trimmed\\n\\n\\nas space\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.6. Line Folding [1.3]
+fn test_suite_204_spec_example_6_6_line_folding_1_3() -> bool {
+    return suite_valid("--- >-\n  trimmed\n  \n \n\n  as\n  space\n", "+STR\n+DOC ---\n=VAL >trimmed\\n\\n\\nas space\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.7. Block Folding
+fn test_suite_205_spec_example_6_7_block_folding() -> bool {
+    return suite_valid(">\n  foo \n \n  \t bar\n\n  baz\n", "+STR\n+DOC\n=VAL >foo \\n\\n\\t bar\\n\\nbaz\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.8. Flow Folding
+fn test_suite_206_spec_example_6_8_flow_folding() -> bool {
+    return suite_valid("\"\n  foo \n \n  \t bar\n\n  baz\n\"\n", "+STR\n+DOC\n=VAL \" foo\\nbar\\nbaz \n-DOC\n-STR\n")
+}
+
+// Spec Example 6.8. Flow Folding [1.3]
+fn test_suite_207_spec_example_6_8_flow_folding_1_3() -> bool {
+    return suite_valid("---\n\"\n  foo \n \n    bar\n\n  baz\n\"\n", "+STR\n+DOC ---\n=VAL \" foo\\nbar\\nbaz \n-DOC\n-STR\n")
+}
+
+// Spec Example 6.9. Separated Comment
+fn test_suite_208_spec_example_6_9_separated_comment() -> bool {
+    return suite_valid("key:    # Comment\n  value\n", "+STR\n+DOC\n+MAP\n=VAL :key\n=VAL :value\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.10. Comment Lines
+fn test_suite_209_spec_example_6_10_comment_lines() -> bool {
+    return suite_valid("  # Comment\n   \n\n\n", "+STR\n-STR\n")
+}
+
+// Spec Example 6.11. Multi-Line Comments
+fn test_suite_210_spec_example_6_11_multi_line_comments() -> bool {
+    return suite_valid("key:    # Comment\n        # lines\n  value\n\n\n", "+STR\n+DOC\n+MAP\n=VAL :key\n=VAL :value\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.12. Separation Spaces
+fn test_suite_211_spec_example_6_12_separation_spaces() -> bool {
+    return suite_valid("{ first: Sammy, last: Sosa }:\n# Statistics:\n  hr:  # Home runs\n     65\n  avg: # Average\n   0.278\n", "+STR\n+DOC\n+MAP\n+MAP {}\n=VAL :first\n=VAL :Sammy\n=VAL :last\n=VAL :Sosa\n-MAP\n+MAP\n=VAL :hr\n=VAL :65\n=VAL :avg\n=VAL :0.278\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.13. Reserved Directives
+fn test_suite_212_spec_example_6_13_reserved_directives() -> bool {
+    return suite_valid("%FOO  bar baz # Should be ignored\n              # with a warning.\n--- \"foo\"\n", "+STR\n+DOC ---\n=VAL \"foo\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.13. Reserved Directives [1.3]
+fn test_suite_213_spec_example_6_13_reserved_directives_1_3() -> bool {
+    return suite_valid("%FOO  bar baz # Should be ignored\n              # with a warning.\n---\n\"foo\"\n", "+STR\n+DOC ---\n=VAL \"foo\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.14. “YAML” directive
+fn test_suite_214_spec_example_6_14_yaml_directive() -> bool {
+    return suite_valid("%YAML 1.3 # Attempt parsing\n          # with a warning\n---\n\"foo\"\n", "+STR\n+DOC ---\n=VAL \"foo\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.16. “TAG” directive
+fn test_suite_215_spec_example_6_16_tag_directive() -> bool {
+    return suite_valid("%TAG !yaml! tag:yaml.org,2002:\n---\n!yaml!str \"foo\"\n", "+STR\n+DOC ---\n=VAL <tag:yaml.org,2002:str> \"foo\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.18. Primary Tag Handle
+fn test_suite_216_spec_example_6_18_primary_tag_handle() -> bool {
+    return suite_valid("# Private\n!foo \"bar\"\n...\n# Global\n%TAG ! tag:example.com,2000:app/\n---\n!foo \"bar\"\n", "+STR\n+DOC\n=VAL <!foo> \"bar\n-DOC ...\n+DOC ---\n=VAL <tag:example.com,2000:app/foo> \"bar\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.18. Primary Tag Handle [1.3]
+fn test_suite_217_spec_example_6_18_primary_tag_handle_1_3() -> bool {
+    return suite_valid("# Private\n---\n!foo \"bar\"\n...\n# Global\n%TAG ! tag:example.com,2000:app/\n---\n!foo \"bar\"\n", "+STR\n+DOC ---\n=VAL <!foo> \"bar\n-DOC ...\n+DOC ---\n=VAL <tag:example.com,2000:app/foo> \"bar\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.19. Secondary Tag Handle
+fn test_suite_218_spec_example_6_19_secondary_tag_handle() -> bool {
+    return suite_valid("%TAG !! tag:example.com,2000:app/\n---\n!!int 1 - 3 # Interval, not integer\n", "+STR\n+DOC ---\n=VAL <tag:example.com,2000:app/int> :1 - 3\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.20. Tag Handles
+fn test_suite_219_spec_example_6_20_tag_handles() -> bool {
+    return suite_valid("%TAG !e! tag:example.com,2000:app/\n---\n!e!foo \"bar\"\n", "+STR\n+DOC ---\n=VAL <tag:example.com,2000:app/foo> \"bar\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.21. Local Tag Prefix
+fn test_suite_220_spec_example_6_21_local_tag_prefix() -> bool {
+    return suite_valid("%TAG !m! !my-\n--- # Bulb here\n!m!light fluorescent\n...\n%TAG !m! !my-\n--- # Color here\n!m!light green\n", "+STR\n+DOC ---\n=VAL <!my-light> :fluorescent\n-DOC ...\n+DOC ---\n=VAL <!my-light> :green\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.22. Global Tag Prefix
+fn test_suite_221_spec_example_6_22_global_tag_prefix() -> bool {
+    return suite_valid("%TAG !e! tag:example.com,2000:app/\n---\n- !e!foo \"bar\"\n", "+STR\n+DOC ---\n+SEQ\n=VAL <tag:example.com,2000:app/foo> \"bar\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.23. Node Properties
+fn test_suite_222_spec_example_6_23_node_properties() -> bool {
+    return suite_valid("!!str &a1 \"foo\":\n  !!str bar\n&a2 baz : *a1\n", "+STR\n+DOC\n+MAP\n=VAL &a1 <tag:yaml.org,2002:str> \"foo\n=VAL <tag:yaml.org,2002:str> :bar\n=VAL &a2 :baz\n=ALI *a1\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.24. Verbatim Tags
+fn test_suite_223_spec_example_6_24_verbatim_tags() -> bool {
+    return suite_valid("!<tag:yaml.org,2002:str> foo :\n  !<!bar> baz\n", "+STR\n+DOC\n+MAP\n=VAL <tag:yaml.org,2002:str> :foo\n=VAL <!bar> :baz\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.26. Tag Shorthands
+fn test_suite_224_spec_example_6_26_tag_shorthands() -> bool {
+    return suite_valid("%TAG !e! tag:example.com,2000:app/\n---\n- !local foo\n- !!str bar\n- !e!tag%21 baz\n", "+STR\n+DOC ---\n+SEQ\n=VAL <!local> :foo\n=VAL <tag:yaml.org,2002:str> :bar\n=VAL <tag:example.com,2000:app/tag!> :baz\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.28. Non-Specific Tags
+fn test_suite_225_spec_example_6_28_non_specific_tags() -> bool {
+    return suite_valid("# Assuming conventional resolution:\n- \"12\"\n- 12\n- ! 12\n", "+STR\n+DOC\n+SEQ\n=VAL \"12\n=VAL :12\n=VAL <!> :12\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 6.29. Node Anchors
+fn test_suite_226_spec_example_6_29_node_anchors() -> bool {
+    return suite_valid("First occurrence: &anchor Value\nSecond occurrence: *anchor\n", "+STR\n+DOC\n+MAP\n=VAL :First occurrence\n=VAL &anchor :Value\n=VAL :Second occurrence\n=ALI *anchor\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.1. Alias Nodes
+fn test_suite_227_spec_example_7_1_alias_nodes() -> bool {
+    return suite_valid("First occurrence: &anchor Foo\nSecond occurrence: *anchor\nOverride anchor: &anchor Bar\nReuse anchor: *anchor\n", "+STR\n+DOC\n+MAP\n=VAL :First occurrence\n=VAL &anchor :Foo\n=VAL :Second occurrence\n=ALI *anchor\n=VAL :Override anchor\n=VAL &anchor :Bar\n=VAL :Reuse anchor\n=ALI *anchor\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.2. Empty Content
+fn test_suite_228_spec_example_7_2_empty_content() -> bool {
+    return suite_valid("{\n  foo : !!str,\n  !!str : bar,\n}\n", "+STR\n+DOC\n+MAP {}\n=VAL :foo\n=VAL <tag:yaml.org,2002:str> :\n=VAL <tag:yaml.org,2002:str> :\n=VAL :bar\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.3. Completely Empty Flow Nodes
+fn test_suite_229_spec_example_7_3_completely_empty_flow_nodes() -> bool {
+    return suite_valid("{\n  ? foo :,\n  : bar,\n}\n", "+STR\n+DOC\n+MAP {}\n=VAL :foo\n=VAL :\n=VAL :\n=VAL :bar\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.4. Double Quoted Implicit Keys
+fn test_suite_230_spec_example_7_4_double_quoted_implicit_keys() -> bool {
+    return suite_valid("\"implicit block key\" : [\n  \"implicit flow key\" : value,\n ]\n", "+STR\n+DOC\n+MAP\n=VAL \"implicit block key\n+SEQ []\n+MAP {}\n=VAL \"implicit flow key\n=VAL :value\n-MAP\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.5. Double Quoted Line Breaks
+fn test_suite_231_spec_example_7_5_double_quoted_line_breaks() -> bool {
+    return suite_valid("\"folded \nto a space,\t\n \nto a line feed, or \t\\\n \\ \tnon-content\"\n", "+STR\n+DOC\n=VAL \"folded to a space,\\nto a line feed, or \\t \\tnon-content\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.5. Double Quoted Line Breaks [1.3]
+fn test_suite_232_spec_example_7_5_double_quoted_line_breaks_1_3() -> bool {
+    return suite_valid("---\n\"folded \nto a space,\n \nto a line feed, or \t\\\n \\ \tnon-content\"\n", "+STR\n+DOC ---\n=VAL \"folded to a space,\\nto a line feed, or \\t \\tnon-content\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.6. Double Quoted Lines
+fn test_suite_233_spec_example_7_6_double_quoted_lines() -> bool {
+    return suite_valid("\" 1st non-empty\n\n 2nd non-empty \n\t3rd non-empty \"\n", "+STR\n+DOC\n=VAL \" 1st non-empty\\n2nd non-empty 3rd non-empty \n-DOC\n-STR\n")
+}
+
+// Spec Example 7.6. Double Quoted Lines [1.3]
+fn test_suite_234_spec_example_7_6_double_quoted_lines_1_3() -> bool {
+    return suite_valid("---\n\" 1st non-empty\n\n 2nd non-empty \n 3rd non-empty \"\n", "+STR\n+DOC ---\n=VAL \" 1st non-empty\\n2nd non-empty 3rd non-empty \n-DOC\n-STR\n")
+}
+
+// Spec Example 7.7. Single Quoted Characters
+fn test_suite_235_spec_example_7_7_single_quoted_characters() -> bool {
+    return suite_valid("'here''s to \"quotes\"'\n", "+STR\n+DOC\n=VAL 'here's to \"quotes\"\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.7. Single Quoted Characters [1.3]
+fn test_suite_236_spec_example_7_7_single_quoted_characters_1_3() -> bool {
+    return suite_valid("---\n'here''s to \"quotes\"'\n", "+STR\n+DOC ---\n=VAL 'here's to \"quotes\"\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.8. Single Quoted Implicit Keys
+fn test_suite_237_spec_example_7_8_single_quoted_implicit_keys() -> bool {
+    return suite_valid("'implicit block key' : [\n  'implicit flow key' : value,\n ]\n", "+STR\n+DOC\n+MAP\n=VAL 'implicit block key\n+SEQ []\n+MAP {}\n=VAL 'implicit flow key\n=VAL :value\n-MAP\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.9. Single Quoted Lines
+fn test_suite_238_spec_example_7_9_single_quoted_lines() -> bool {
+    return suite_valid("' 1st non-empty\n\n 2nd non-empty \n\t3rd non-empty '\n", "+STR\n+DOC\n=VAL ' 1st non-empty\\n2nd non-empty 3rd non-empty \n-DOC\n-STR\n")
+}
+
+// Spec Example 7.9. Single Quoted Lines [1.3]
+fn test_suite_239_spec_example_7_9_single_quoted_lines_1_3() -> bool {
+    return suite_valid("---\n' 1st non-empty\n\n 2nd non-empty \n 3rd non-empty '\n", "+STR\n+DOC ---\n=VAL ' 1st non-empty\\n2nd non-empty 3rd non-empty \n-DOC\n-STR\n")
+}
+
+// Spec Example 7.10. Plain Characters
+fn test_suite_240_spec_example_7_10_plain_characters() -> bool {
+    return suite_valid("# Outside flow collection:\n- ::vector\n- \": - ()\"\n- Up, up, and away!\n- -123\n- http://example.com/foo#bar\n# Inside flow collection:\n- [ ::vector,\n  \": - ()\",\n  \"Up, up and away!\",\n  -123,\n  http://example.com/foo#bar ]\n", "+STR\n+DOC\n+SEQ\n=VAL :::vector\n=VAL \": - ()\n=VAL :Up, up, and away!\n=VAL :-123\n=VAL :http://example.com/foo#bar\n+SEQ []\n=VAL :::vector\n=VAL \": - ()\n=VAL \"Up, up and away!\n=VAL :-123\n=VAL :http://example.com/foo#bar\n-SEQ\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.11. Plain Implicit Keys
+fn test_suite_241_spec_example_7_11_plain_implicit_keys() -> bool {
+    return suite_valid("implicit block key : [\n  implicit flow key : value,\n ]\n", "+STR\n+DOC\n+MAP\n=VAL :implicit block key\n+SEQ []\n+MAP {}\n=VAL :implicit flow key\n=VAL :value\n-MAP\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.12. Plain Lines
+fn test_suite_242_spec_example_7_12_plain_lines() -> bool {
+    return suite_valid("1st non-empty\n\n 2nd non-empty \n\t3rd non-empty\n", "+STR\n+DOC\n=VAL :1st non-empty\\n2nd non-empty 3rd non-empty\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.13. Flow Sequence
+fn test_suite_243_spec_example_7_13_flow_sequence() -> bool {
+    return suite_valid("- [ one, two, ]\n- [three ,four]\n", "+STR\n+DOC\n+SEQ\n+SEQ []\n=VAL :one\n=VAL :two\n-SEQ\n+SEQ []\n=VAL :three\n=VAL :four\n-SEQ\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.14. Flow Sequence Entries
+fn test_suite_244_spec_example_7_14_flow_sequence_entries() -> bool {
+    return suite_valid("[\n\"double\n quoted\", 'single\n           quoted',\nplain\n text, [ nested ],\nsingle: pair,\n]\n", "+STR\n+DOC\n+SEQ []\n=VAL \"double quoted\n=VAL 'single quoted\n=VAL :plain text\n+SEQ []\n=VAL :nested\n-SEQ\n+MAP {}\n=VAL :single\n=VAL :pair\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.15. Flow Mappings
+fn test_suite_245_spec_example_7_15_flow_mappings() -> bool {
+    return suite_valid("- { one : two , three: four , }\n- {five: six,seven : eight}\n", "+STR\n+DOC\n+SEQ\n+MAP {}\n=VAL :one\n=VAL :two\n=VAL :three\n=VAL :four\n-MAP\n+MAP {}\n=VAL :five\n=VAL :six\n=VAL :seven\n=VAL :eight\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.16. Flow Mapping Entries
+fn test_suite_246_spec_example_7_16_flow_mapping_entries() -> bool {
+    return suite_valid("{\n? explicit: entry,\nimplicit: entry,\n?\n}\n", "+STR\n+DOC\n+MAP {}\n=VAL :explicit\n=VAL :entry\n=VAL :implicit\n=VAL :entry\n=VAL :\n=VAL :\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.17. Flow Mapping Separate Values
+fn test_suite_247_spec_example_7_17_flow_mapping_separate_values() -> bool {
+    return suite_valid("{\nunquoted : \"separate\",\nhttp://foo.com,\nomitted value:,\n: omitted key,\n}\n", "+STR\n+DOC\n+MAP {}\n=VAL :unquoted\n=VAL \"separate\n=VAL :http://foo.com\n=VAL :\n=VAL :omitted value\n=VAL :\n=VAL :\n=VAL :omitted key\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.18. Flow Mapping Adjacent Values
+fn test_suite_248_spec_example_7_18_flow_mapping_adjacent_values() -> bool {
+    return suite_valid("{\n\"adjacent\":value,\n\"readable\": value,\n\"empty\":\n}\n", "+STR\n+DOC\n+MAP {}\n=VAL \"adjacent\n=VAL :value\n=VAL \"readable\n=VAL :value\n=VAL \"empty\n=VAL :\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.19. Single Pair Flow Mappings
+fn test_suite_249_spec_example_7_19_single_pair_flow_mappings() -> bool {
+    return suite_valid("[\nfoo: bar\n]\n", "+STR\n+DOC\n+SEQ []\n+MAP {}\n=VAL :foo\n=VAL :bar\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.20. Single Pair Explicit Entry
+fn test_suite_250_spec_example_7_20_single_pair_explicit_entry() -> bool {
+    return suite_valid("[\n? foo\n bar : baz\n]\n", "+STR\n+DOC\n+SEQ []\n+MAP {}\n=VAL :foo bar\n=VAL :baz\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.21. Single Pair Implicit Entries
+fn test_suite_251_spec_example_7_21_single_pair_implicit_entries() -> bool {
+    return suite_valid("- [ YAML : separate ]\n- [ : empty key entry ]\n- [ {JSON: like}:adjacent ]\n", "+STR\n+DOC\n+SEQ\n+SEQ []\n+MAP {}\n=VAL :YAML\n=VAL :separate\n-MAP\n-SEQ\n+SEQ []\n+MAP {}\n=VAL :\n=VAL :empty key entry\n-MAP\n-SEQ\n+SEQ []\n+MAP {}\n+MAP {}\n=VAL :JSON\n=VAL :like\n-MAP\n=VAL :adjacent\n-MAP\n-SEQ\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.21. Single Pair Implicit Entries [1.3
+fn test_suite_252_spec_example_7_21_single_pair_implicit_entries_1() -> bool {
+    return suite_valid("- [ YAML : separate ]\n- [ : empty key entry ]\n- [ \"JSON like\":adjacent ]\n", "+STR\n+DOC\n+SEQ\n+SEQ []\n+MAP {}\n=VAL :YAML\n=VAL :separate\n-MAP\n-SEQ\n+SEQ []\n+MAP {}\n=VAL :\n=VAL :empty key entry\n-MAP\n-SEQ\n+SEQ []\n+MAP {}\n=VAL \"JSON like\n=VAL :adjacent\n-MAP\n-SEQ\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.23. Flow Content
+fn test_suite_253_spec_example_7_23_flow_content() -> bool {
+    return suite_valid("- [ a, b ]\n- { a: b }\n- \"a\"\n- 'b'\n- c\n", "+STR\n+DOC\n+SEQ\n+SEQ []\n=VAL :a\n=VAL :b\n-SEQ\n+MAP {}\n=VAL :a\n=VAL :b\n-MAP\n=VAL \"a\n=VAL 'b\n=VAL :c\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 7.24. Flow Nodes
+fn test_suite_254_spec_example_7_24_flow_nodes() -> bool {
+    return suite_valid("- !!str \"a\"\n- 'b'\n- &anchor \"c\"\n- *anchor\n- !!str\n", "+STR\n+DOC\n+SEQ\n=VAL <tag:yaml.org,2002:str> \"a\n=VAL 'b\n=VAL &anchor \"c\n=ALI *anchor\n=VAL <tag:yaml.org,2002:str> :\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.1. Block Scalar Header
+fn test_suite_255_spec_example_8_1_block_scalar_header() -> bool {
+    return suite_valid("- | # Empty header↓\n literal\n- >1 # Indentation indicator↓\n  folded\n- |+ # Chomping indicator↓\n keep\n\n- >1- # Both indicators↓\n  strip\n", "+STR\n+DOC\n+SEQ\n=VAL |literal\\n\n=VAL > folded\\n\n=VAL |keep\\n\\n\n=VAL > strip\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.2. Block Indentation Indicator
+fn test_suite_256_spec_example_8_2_block_indentation_indicator() -> bool {
+    return suite_valid("- |\n detected\n- >\n \n  \n  # detected\n- |1\n  explicit\n- >\n \t\n detected\n", "+STR\n+DOC\n+SEQ\n=VAL |detected\\n\n=VAL >\\n\\n# detected\\n\n=VAL | explicit\\n\n=VAL >\\t\\ndetected\\n\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.2. Block Indentation Indicator [1.3]
+fn test_suite_257_spec_example_8_2_block_indentation_indicator_1_3() -> bool {
+    return suite_valid("- |\n detected\n- >\n \n  \n  # detected\n- |1\n  explicit\n- >\n detected\n", "+STR\n+DOC\n+SEQ\n=VAL |detected\\n\n=VAL >\\n\\n# detected\\n\n=VAL | explicit\\n\n=VAL >detected\\n\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.4. Chomping Final Line Break
+fn test_suite_258_spec_example_8_4_chomping_final_line_break() -> bool {
+    return suite_valid("strip: |-\n  text\nclip: |\n  text\nkeep: |+\n  text\n", "+STR\n+DOC\n+MAP\n=VAL :strip\n=VAL |text\n=VAL :clip\n=VAL |text\\n\n=VAL :keep\n=VAL |text\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.5. Chomping Trailing Lines
+fn test_suite_259_spec_example_8_5_chomping_trailing_lines() -> bool {
+    return suite_valid(" # Strip\n  # Comments:\nstrip: |-\n  # text\n  \n # Clip\n  # comments:\n\nclip: |\n  # text\n \n # Keep\n  # comments:\n\nkeep: |+\n  # text\n\n # Trail\n  # comments.\n", "+STR\n+DOC\n+MAP\n=VAL :strip\n=VAL |# text\n=VAL :clip\n=VAL |# text\\n\n=VAL :keep\n=VAL |# text\\n\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.6. Empty Scalar Chomping
+fn test_suite_260_spec_example_8_6_empty_scalar_chomping() -> bool {
+    return suite_valid("strip: >-\n\nclip: >\n\nkeep: |+\n\n", "+STR\n+DOC\n+MAP\n=VAL :strip\n=VAL >\n=VAL :clip\n=VAL >\n=VAL :keep\n=VAL |\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.7. Literal Scalar
+fn test_suite_261_spec_example_8_7_literal_scalar() -> bool {
+    return suite_valid("|\n literal\n \ttext\n\n\n", "+STR\n+DOC\n=VAL |literal\\n\\ttext\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.7. Literal Scalar [1.3]
+fn test_suite_262_spec_example_8_7_literal_scalar_1_3() -> bool {
+    return suite_valid("--- |\n literal\n \ttext\n\n\n", "+STR\n+DOC ---\n=VAL |literal\\n\\ttext\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.8. Literal Content
+fn test_suite_263_spec_example_8_8_literal_content() -> bool {
+    return suite_valid("|\n \n  \n  literal\n   \n  \n  text\n\n # Comment\n", "+STR\n+DOC\n=VAL |\\n\\nliteral\\n \\n\\ntext\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.8. Literal Content [1.3]
+fn test_suite_264_spec_example_8_8_literal_content_1_3() -> bool {
+    return suite_valid("--- |\n \n  \n  literal\n   \n  \n  text\n\n # Comment\n", "+STR\n+DOC ---\n=VAL |\\n\\nliteral\\n \\n\\ntext\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.9. Folded Scalar
+fn test_suite_265_spec_example_8_9_folded_scalar() -> bool {
+    return suite_valid(">\n folded\n text\n\n\n", "+STR\n+DOC\n=VAL >folded text\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.9. Folded Scalar [1.3]
+fn test_suite_266_spec_example_8_9_folded_scalar_1_3() -> bool {
+    return suite_valid("--- >\n folded\n text\n\n\n", "+STR\n+DOC ---\n=VAL >folded text\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.10. Folded Lines - 8.13. Final Empty Lines
+fn test_suite_267_spec_example_8_10_folded_lines_8_13_final_empty() -> bool {
+    return suite_valid(">\n\n folded\n line\n\n next\n line\n   * bullet\n\n   * list\n   * lines\n\n last\n line\n\n# Comment\n", "+STR\n+DOC\n=VAL >\\nfolded line\\nnext line\\n  * bullet\\n\\n  * list\\n  * lines\\n\\nlast line\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.14. Block Sequence
+fn test_suite_268_spec_example_8_14_block_sequence() -> bool {
+    return suite_valid("block sequence:\n  - one\n  - two : three\n", "+STR\n+DOC\n+MAP\n=VAL :block sequence\n+SEQ\n=VAL :one\n+MAP\n=VAL :two\n=VAL :three\n-MAP\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.15. Block Sequence Entry Types
+fn test_suite_269_spec_example_8_15_block_sequence_entry_types() -> bool {
+    return suite_valid("- # Empty\n- |\n block node\n- - one # Compact\n  - two # sequence\n- one: two # Compact mapping\n", "+STR\n+DOC\n+SEQ\n=VAL :\n=VAL |block node\\n\n+SEQ\n=VAL :one\n=VAL :two\n-SEQ\n+MAP\n=VAL :one\n=VAL :two\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.16. Block Mappings
+fn test_suite_270_spec_example_8_16_block_mappings() -> bool {
+    return suite_valid("block mapping:\n key: value\n", "+STR\n+DOC\n+MAP\n=VAL :block mapping\n+MAP\n=VAL :key\n=VAL :value\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.17. Explicit Block Mapping Entries
+fn test_suite_271_spec_example_8_17_explicit_block_mapping_entries() -> bool {
+    return suite_valid("? explicit key # Empty value\n? |\n  block key\n: - one # Explicit compact\n  - two # block value\n", "+STR\n+DOC\n+MAP\n=VAL :explicit key\n=VAL :\n=VAL |block key\\n\n+SEQ\n=VAL :one\n=VAL :two\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.18. Implicit Block Mapping Entries
+fn test_suite_272_spec_example_8_18_implicit_block_mapping_entries() -> bool {
+    return suite_valid("plain key: in-line value\n: # Both empty\n\"quoted key\":\n- entry\n", "+STR\n+DOC\n+MAP\n=VAL :plain key\n=VAL :in-line value\n=VAL :\n=VAL :\n=VAL \"quoted key\n+SEQ\n=VAL :entry\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.19. Compact Block Mappings
+fn test_suite_273_spec_example_8_19_compact_block_mappings() -> bool {
+    return suite_valid("- sun: yellow\n- ? earth: blue\n  : moon: white\n", "+STR\n+DOC\n+SEQ\n+MAP\n=VAL :sun\n=VAL :yellow\n-MAP\n+MAP\n+MAP\n=VAL :earth\n=VAL :blue\n-MAP\n+MAP\n=VAL :moon\n=VAL :white\n-MAP\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.20. Block Node Types
+fn test_suite_274_spec_example_8_20_block_node_types() -> bool {
+    return suite_valid("-\n  \"flow in block\"\n- >\n Block scalar\n- !!map # Block collection\n  foo : bar\n", "+STR\n+DOC\n+SEQ\n=VAL \"flow in block\n=VAL >Block scalar\\n\n+MAP <tag:yaml.org,2002:map>\n=VAL :foo\n=VAL :bar\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.21. Block Scalar Nodes
+fn test_suite_275_spec_example_8_21_block_scalar_nodes() -> bool {
+    return suite_valid("literal: |2\n  value\nfolded:\n   !foo\n  >1\n value\n", "+STR\n+DOC\n+MAP\n=VAL :literal\n=VAL |value\\n\n=VAL :folded\n=VAL <!foo> >value\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.21. Block Scalar Nodes [1.3]
+fn test_suite_276_spec_example_8_21_block_scalar_nodes_1_3() -> bool {
+    return suite_valid("literal: |2\n  value\nfolded: !foo >1\n value\n", "+STR\n+DOC\n+MAP\n=VAL :literal\n=VAL |value\\n\n=VAL :folded\n=VAL <!foo> >value\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 8.22. Block Collection Nodes
+fn test_suite_277_spec_example_8_22_block_collection_nodes() -> bool {
+    return suite_valid("sequence: !!seq\n- entry\n- !!seq\n - nested\nmapping: !!map\n foo: bar\n", "+STR\n+DOC\n+MAP\n=VAL :sequence\n+SEQ <tag:yaml.org,2002:seq>\n=VAL :entry\n+SEQ <tag:yaml.org,2002:seq>\n=VAL :nested\n-SEQ\n-SEQ\n=VAL :mapping\n+MAP <tag:yaml.org,2002:map>\n=VAL :foo\n=VAL :bar\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 9.2. Document Markers
+fn test_suite_278_spec_example_9_2_document_markers() -> bool {
+    return suite_valid("%YAML 1.2\n---\nDocument\n... # Suffix\n", "+STR\n+DOC ---\n=VAL :Document\n-DOC ...\n-STR\n")
+}
+
+// Spec Example 9.3. Bare Documents
+fn test_suite_279_spec_example_9_3_bare_documents() -> bool {
+    return suite_valid("Bare\ndocument\n...\n# No document\n...\n|\n%!PS-Adobe-2.0 # Not the first line\n", "+STR\n+DOC\n=VAL :Bare document\n-DOC ...\n+DOC\n=VAL |%!PS-Adobe-2.0 # Not the first line\\n\n-DOC\n-STR\n")
+}
+
+// Spec Example 9.4. Explicit Documents
+fn test_suite_280_spec_example_9_4_explicit_documents() -> bool {
+    return suite_valid("---\n{ matches\n% : 20 }\n...\n---\n# Empty\n...\n", "+STR\n+DOC ---\n+MAP {}\n=VAL :matches %\n=VAL :20\n-MAP\n-DOC ...\n+DOC ---\n=VAL :\n-DOC ...\n-STR\n")
+}
+
+// Spec Example 9.5. Directives Documents
+fn test_suite_281_spec_example_9_5_directives_documents() -> bool {
+    return suite_valid("%YAML 1.2\n--- |\n%!PS-Adobe-2.0\n...\n%YAML 1.2\n---\n# Empty\n...\n", "+STR\n+DOC ---\n=VAL |%!PS-Adobe-2.0\\n\n-DOC ...\n+DOC ---\n=VAL :\n-DOC ...\n-STR\n")
+}
+
+// Spec Example 9.6. Stream
+fn test_suite_282_spec_example_9_6_stream() -> bool {
+    return suite_valid("Document\n---\n# Empty\n...\n%YAML 1.2\n---\nmatches %: 20\n", "+STR\n+DOC\n=VAL :Document\n-DOC\n+DOC ---\n=VAL :\n-DOC ...\n+DOC ---\n+MAP\n=VAL :matches %\n=VAL :20\n-MAP\n-DOC\n-STR\n")
+}
+
+// Spec Example 9.6. Stream [1.3]
+fn test_suite_283_spec_example_9_6_stream_1_3() -> bool {
+    return suite_valid("Mapping: Document\n---\n# Empty\n...\n%YAML 1.2\n---\nmatches %: 20\n", "+STR\n+DOC\n+MAP\n=VAL :Mapping\n=VAL :Document\n-MAP\n-DOC\n+DOC ---\n=VAL :\n-DOC ...\n+DOC ---\n+MAP\n=VAL :matches %\n=VAL :20\n-MAP\n-DOC\n-STR\n")
+}
+
+// Tab after document header
+fn test_suite_284_tab_after_document_header() -> bool {
+    return suite_valid("---\tscalar\n", "+STR\n+DOC ---\n=VAL :scalar\n-DOC\n-STR\n")
+}
+
+// Tab at beginning of line followed by a flow mapping
+fn test_suite_285_tab_at_beginning_of_line_followed_by_a_flow_mapp() -> bool {
+    return suite_valid("\t{}\n", "+STR\n+DOC\n+MAP {}\n-MAP\n-DOC\n-STR\n")
+}
+
+// Tag shorthand used in documents but only defined in the first
+// The corpus marks this valid, but a %TAG directive applies only to the next document (spec 6.8.2; yaml-test-suite QLJ7).
+fn test_suite_286_tag_shorthand_used_in_documents_but_only_defined() -> bool {
+    return suite_invalid("%TAG !prefix! tag:example.com,2011:\n--- !prefix!A\na: b\n--- !prefix!B\nc: d\n--- !prefix!C\ne: f\n")
+}
+
+// Tags for Block Objects
+fn test_suite_287_tags_for_block_objects() -> bool {
+    return suite_valid("foo: !!seq\n  - !!str a\n  - !!map\n    key: !!str value\n", "+STR\n+DOC\n+MAP\n=VAL :foo\n+SEQ <tag:yaml.org,2002:seq>\n=VAL <tag:yaml.org,2002:str> :a\n+MAP <tag:yaml.org,2002:map>\n=VAL :key\n=VAL <tag:yaml.org,2002:str> :value\n-MAP\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Tags for Flow Objects
+fn test_suite_288_tags_for_flow_objects() -> bool {
+    return suite_valid("!!map {\n  k: !!seq\n  [ a, !!str b]\n}\n", "+STR\n+DOC\n+MAP {} <tag:yaml.org,2002:map>\n=VAL :k\n+SEQ [] <tag:yaml.org,2002:seq>\n=VAL :a\n=VAL <tag:yaml.org,2002:str> :b\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
+// Tags for Root Objects
+fn test_suite_289_tags_for_root_objects() -> bool {
+    return suite_valid("--- !!map\n? a\n: b\n--- !!seq\n- !!str c\n--- !!str\nd\ne\n", "+STR\n+DOC ---\n+MAP <tag:yaml.org,2002:map>\n=VAL :a\n=VAL :b\n-MAP\n-DOC\n+DOC ---\n+SEQ <tag:yaml.org,2002:seq>\n=VAL <tag:yaml.org,2002:str> :c\n-SEQ\n-DOC\n+DOC ---\n=VAL <tag:yaml.org,2002:str> :d e\n-DOC\n-STR\n")
+}
+
+// Tags in Block Sequence
+fn test_suite_290_tags_in_block_sequence() -> bool {
+    return suite_valid(" - !!str a\n - b\n - !!int 42\n - d\n", "+STR\n+DOC\n+SEQ\n=VAL <tag:yaml.org,2002:str> :a\n=VAL :b\n=VAL <tag:yaml.org,2002:int> :42\n=VAL :d\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Tags in Explicit Mapping
+fn test_suite_291_tags_in_explicit_mapping() -> bool {
+    return suite_valid("? !!str a\n: !!int 47\n? c\n: !!str d\n", "+STR\n+DOC\n+MAP\n=VAL <tag:yaml.org,2002:str> :a\n=VAL <tag:yaml.org,2002:int> :47\n=VAL :c\n=VAL <tag:yaml.org,2002:str> :d\n-MAP\n-DOC\n-STR\n")
+}
+
+// Tags in Implicit Mapping
+fn test_suite_292_tags_in_implicit_mapping() -> bool {
+    return suite_valid("!!str a: b\nc: !!int 42\ne: !!str f\ng: h\n!!int 23: !!bool false\n", "+STR\n+DOC\n+MAP\n=VAL <tag:yaml.org,2002:str> :a\n=VAL :b\n=VAL :c\n=VAL <tag:yaml.org,2002:int> :42\n=VAL :e\n=VAL <tag:yaml.org,2002:str> :f\n=VAL :g\n=VAL :h\n=VAL <tag:yaml.org,2002:int> :23\n=VAL <tag:yaml.org,2002:bool> :false\n-MAP\n-DOC\n-STR\n")
+}
+
+// Tags on Empty Scalars
+fn test_suite_293_tags_on_empty_scalars() -> bool {
+    return suite_valid("- !!str\n-\n  !!null : a\n  b: !!str\n- !!str : !!null\n", "+STR\n+DOC\n+SEQ\n=VAL <tag:yaml.org,2002:str> :\n+MAP\n=VAL <tag:yaml.org,2002:null> :\n=VAL :a\n=VAL :b\n=VAL <tag:yaml.org,2002:str> :\n-MAP\n+MAP\n=VAL <tag:yaml.org,2002:str> :\n=VAL <tag:yaml.org,2002:null> :\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Three dashes and content without space
+fn test_suite_294_three_dashes_and_content_without_space() -> bool {
+    return suite_valid("---word1\nword2\n", "+STR\n+DOC\n=VAL :---word1 word2\n-DOC\n-STR\n")
+}
+
+// Three dashes and content without space [1.3]
+fn test_suite_295_three_dashes_and_content_without_space_1_3() -> bool {
+    return suite_valid("---\n---word1\nword2\n", "+STR\n+DOC ---\n=VAL :---word1 word2\n-DOC\n-STR\n")
+}
+
+// Trailing comment in multiline plain scalar [INVALID]
+fn test_suite_296_trailing_comment_in_multiline_plain_scalar() -> bool {
+    return suite_invalid("---\nplain: a\n       b # end of scalar\n       c\n")
+}
+
+// Trailing content after quoted value [INVALID]
+fn test_suite_297_trailing_content_after_quoted_value() -> bool {
+    return suite_invalid("key1: \"quoted1\"\nkey2: \"quoted2\" trailing content\nkey3: \"quoted3\"\n")
+}
+
+// Trailing content that looks like a mapping [INVALID]
+fn test_suite_298_trailing_content_that_looks_like_a_mapping() -> bool {
+    return suite_invalid("key1: \"quoted1\"\nkey2: \"quoted2\" no key: nor value\nkey3: \"quoted3\"\n")
+}
+
+// Two document start markers
+fn test_suite_299_two_document_start_markers() -> bool {
+    return suite_valid("---\n---\n", "+STR\n+DOC ---\n=VAL :\n-DOC\n+DOC ---\n=VAL :\n-DOC\n-STR\n")
+}
+
+// Various combinations of explicit block mappings
+fn test_suite_300_various_combinations_of_explicit_block_mappings() -> bool {
+    return suite_valid("complex1:\n  ? - a\ncomplex2:\n  ? - a\n  : b\ncomplex3:\n  ? - a\n  : >\n    b\ncomplex4:\n  ? >\n    a\n  :\ncomplex5:\n  ? - a\n  : - b\n", "+STR\n+DOC\n+MAP\n=VAL :complex1\n+MAP\n+SEQ\n=VAL :a\n-SEQ\n=VAL :\n-MAP\n=VAL :complex2\n+MAP\n+SEQ\n=VAL :a\n-SEQ\n=VAL :b\n-MAP\n=VAL :complex3\n+MAP\n+SEQ\n=VAL :a\n-SEQ\n=VAL >b\\n\n-MAP\n=VAL :complex4\n+MAP\n=VAL >a\\n\n=VAL :\n-MAP\n=VAL :complex5\n+MAP\n+SEQ\n=VAL :a\n-SEQ\n+SEQ\n=VAL :b\n-SEQ\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Various combinations of tags and anchors
+fn test_suite_301_various_combinations_of_tags_and_anchors() -> bool {
+    return suite_valid("---\n&a1\n!!str\nscalar1\n---\n!!str\n&a2\nscalar2\n---\n&a3\n!!str scalar3\n---\n&a4 !!map\n&a5 !!str key5: value4\n---\na6: 1\n&anchor6 b6: 2\n---\n!!map\n&a8 !!str key8: value7\n---\n!!map\n!!str &a10 key10: value9\n---\n!!str &a11\nvalue11\n", "+STR\n+DOC ---\n=VAL &a1 <tag:yaml.org,2002:str> :scalar1\n-DOC\n+DOC ---\n=VAL &a2 <tag:yaml.org,2002:str> :scalar2\n-DOC\n+DOC ---\n=VAL &a3 <tag:yaml.org,2002:str> :scalar3\n-DOC\n+DOC ---\n+MAP &a4 <tag:yaml.org,2002:map>\n=VAL &a5 <tag:yaml.org,2002:str> :key5\n=VAL :value4\n-MAP\n-DOC\n+DOC ---\n+MAP\n=VAL :a6\n=VAL :1\n=VAL &anchor6 :b6\n=VAL :2\n-MAP\n-DOC\n+DOC ---\n+MAP <tag:yaml.org,2002:map>\n=VAL &a8 <tag:yaml.org,2002:str> :key8\n=VAL :value7\n-MAP\n-DOC\n+DOC ---\n+MAP <tag:yaml.org,2002:map>\n=VAL &a10 <tag:yaml.org,2002:str> :key10\n=VAL :value9\n-MAP\n-DOC\n+DOC ---\n=VAL &a11 <tag:yaml.org,2002:str> :value11\n-DOC\n-STR\n")
+}
+
+// Various empty or newline only quoted strings
+fn test_suite_302_various_empty_or_newline_only_quoted_strings() -> bool {
+    return suite_valid("---\na: '\n  '\nb: '  \n  '\nc: \"\n  \"\nd: \"  \n  \"\ne: '\n\n  '\nf: \"\n\n  \"\ng: '\n\n\n  '\nh: \"\n\n\n  \"\n", "+STR\n+DOC ---\n+MAP\n=VAL :a\n=VAL ' \n=VAL :b\n=VAL ' \n=VAL :c\n=VAL \" \n=VAL :d\n=VAL \" \n=VAL :e\n=VAL '\\n\n=VAL :f\n=VAL \"\\n\n=VAL :g\n=VAL '\\n\\n\n=VAL :h\n=VAL \"\\n\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Various location of anchors in flow sequence
+fn test_suite_303_various_location_of_anchors_in_flow_sequence() -> bool {
+    return suite_valid("&flowseq [\n a: b,\n &c c: d,\n { &e e: f },\n &g { g: h }\n]\n", "+STR\n+DOC\n+SEQ [] &flowseq\n+MAP {}\n=VAL :a\n=VAL :b\n-MAP\n+MAP {}\n=VAL &c :c\n=VAL :d\n-MAP\n+MAP {}\n=VAL &e :e\n=VAL :f\n-MAP\n+MAP {} &g\n=VAL :g\n=VAL :h\n-MAP\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Various Trailing Comments
+fn test_suite_304_various_trailing_comments() -> bool {
+    return suite_valid("a: \"double\n  quotes\" # lala\nb: plain\n value  # lala\nc  : #lala\n  d\n? # lala\n - seq1\n: # lala\n - #lala\n  seq2\ne:\n &node # lala\n - x: y\nblock: > # lala\n  abcde\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL \"double quotes\n=VAL :b\n=VAL :plain value\n=VAL :c\n=VAL :d\n+SEQ\n=VAL :seq1\n-SEQ\n+SEQ\n=VAL :seq2\n-SEQ\n=VAL :e\n+SEQ &node\n+MAP\n=VAL :x\n=VAL :y\n-MAP\n-SEQ\n=VAL :block\n=VAL >abcde\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Various Trailing Comments [1.3]
+fn test_suite_305_various_trailing_comments_1_3() -> bool {
+    return suite_valid("a: \"double\n  quotes\" # lala\nb: plain\n value  # lala\nc  : #lala\n  d\n? # lala\n - seq1\n: # lala\n - #lala\n  seq2\ne: &node # lala\n - x: y\nblock: > # lala\n  abcde\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL \"double quotes\n=VAL :b\n=VAL :plain value\n=VAL :c\n=VAL :d\n+SEQ\n=VAL :seq1\n-SEQ\n+SEQ\n=VAL :seq2\n-SEQ\n=VAL :e\n+SEQ &node\n+MAP\n=VAL :x\n=VAL :y\n-MAP\n-SEQ\n=VAL :block\n=VAL >abcde\\n\n-MAP\n-DOC\n-STR\n")
+}
+
+// Various trailing tabs
+fn test_suite_306_various_trailing_tabs() -> bool {
+    return suite_valid("a: b\t\nseq:\t\n - a\t\nc: d\t#X\n", "+STR\n+DOC\n+MAP\n=VAL :a\n=VAL :b\n=VAL :seq\n+SEQ\n=VAL :a\n-SEQ\n=VAL :c\n=VAL :d\n-MAP\n-DOC\n-STR\n")
+}
+
+// Whitespace After Scalars in Flow
+fn test_suite_307_whitespace_after_scalars_in_flow() -> bool {
+    return suite_valid("- [a, b , c ]\n- { \"a\"  : b\n   , c : 'd' ,\n   e   : \"f\"\n  }\n- [      ]\n", "+STR\n+DOC\n+SEQ\n+SEQ []\n=VAL :a\n=VAL :b\n=VAL :c\n-SEQ\n+MAP {}\n=VAL \"a\n=VAL :b\n=VAL :c\n=VAL 'd\n=VAL :e\n=VAL \"f\n-MAP\n+SEQ []\n-SEQ\n-SEQ\n-DOC\n-STR\n")
+}
+
+// Whitespace around colon in mappings
+fn test_suite_308_whitespace_around_colon_in_mappings() -> bool {
+    return suite_valid("\"top1\" : \n  \"key1\" : &alias1 scalar1\n'top2' : \n  'key2' : &alias2 scalar2\ntop3: &node3 \n  *alias1 : scalar3\ntop4: \n  *alias2 : scalar4\ntop5   :    \n  scalar5\ntop6: \n  &anchor6 'key6' : scalar6\n", "+STR\n+DOC\n+MAP\n=VAL \"top1\n+MAP\n=VAL \"key1\n=VAL &alias1 :scalar1\n-MAP\n=VAL 'top2\n+MAP\n=VAL 'key2\n=VAL &alias2 :scalar2\n-MAP\n=VAL :top3\n+MAP &node3\n=ALI *alias1\n=VAL :scalar3\n-MAP\n=VAL :top4\n+MAP\n=ALI *alias2\n=VAL :scalar4\n-MAP\n=VAL :top5\n=VAL :scalar5\n=VAL :top6\n+MAP\n=VAL &anchor6 'key6\n=VAL :scalar6\n-MAP\n-MAP\n-DOC\n-STR\n")
+}
+
+// Wrong indendation in Map [INVALID]
+fn test_suite_309_wrong_indendation_in_map() -> bool {
+    return suite_invalid("key:\n  ok: 1\n wrong: 2\n")
+}
+
+// Wrong indendation in mapping [INVALID]
+fn test_suite_310_wrong_indendation_in_mapping() -> bool {
+    return suite_invalid("k1: v1\n k2: v2\n")
+}
+
+// Wrong indendation in Sequence [INVALID]
+fn test_suite_311_wrong_indendation_in_sequence() -> bool {
+    return suite_invalid("key:\n   - ok\n   - also ok\n  - wrong\n")
+}
+
+// Wrong indented flow sequence [INVALID]
+fn test_suite_312_wrong_indented_flow_sequence() -> bool {
+    return suite_invalid("---\nflow: [a,\nb,\nc]\n")
+}
+
+// Wrong indented multiline quoted scalar [INVALID]
+fn test_suite_313_wrong_indented_multiline_quoted_scalar() -> bool {
+    return suite_invalid("---\nquoted: \"a\nb\nc\"\n")
+}
+
+// Wrong indented sequence item [INVALID]
+fn test_suite_314_wrong_indented_sequence_item() -> bool {
+    return suite_invalid("- key: value\n - item1\n")
+}
+
+// YAML directive without document end marker [INVALID]
+fn test_suite_315_yaml_directive_without_document_end_marker() -> bool {
+    return suite_invalid("---\nkey: value\n%YAML 1.2\n---\n")
+}
+
+// Zero indented block scalar
+fn test_suite_316_zero_indented_block_scalar() -> bool {
+    return suite_valid("--- >\nline1\nline2\nline3\n", "+STR\n+DOC ---\n=VAL >line1 line2 line3\\n\n-DOC\n-STR\n")
+}
+
+// Zero indented block scalar with line that looks like a comment
+fn test_suite_317_zero_indented_block_scalar_with_line_that_looks() -> bool {
+    return suite_valid("--- >\nline1\n# no comment\nline3\n", "+STR\n+DOC ---\n=VAL >line1 # no comment line3\\n\n-DOC\n-STR\n")
+}
+
+// Zero-indented sequences in explicit mapping keys
+fn test_suite_318_zero_indented_sequences_in_explicit_mapping_keys() -> bool {
+    return suite_valid("---\n?\n- a\n- b\n:\n- c\n- d\n", "+STR\n+DOC ---\n+MAP\n+SEQ\n=VAL :a\n=VAL :b\n-SEQ\n+SEQ\n=VAL :c\n=VAL :d\n-SEQ\n-MAP\n-DOC\n-STR\n")
+}
+
